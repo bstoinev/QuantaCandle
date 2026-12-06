@@ -70,7 +70,9 @@ public static class TradeRecorderCommand
             collectorOptions,
             retryOptions,
             CreateTradeSourceRegistration(exchange, binanceWsBase, tradesPerSecond),
-            CreateTradeSinkRegistration(sink, outputDir, s3Bucket, s3Prefix));
+            CreateTradeSinkRegistration(sink, outputDir, s3Bucket, s3Prefix),
+            options.ContainsKey("diagnostics"),
+            outputDir);
 
         return runOptions;
     }
@@ -87,6 +89,7 @@ public static class TradeRecorderCommand
         writer.WriteLine("Usage:");
         writer.WriteLine("  BTCUSDT --exchange Binance|-x Binance [--duration 10m] [--capacity 10000] [--batchSize 500] [--flushInterval 1s] [--checkpointInterval 1h] [--cacheSize 1024] [--sink file|s3|null|-to file|s3|null] [--outDir trade-data]");
         writer.WriteLine("    Omit --duration to keep recording until the host or process is stopped.");
+        writer.WriteLine("    Optional --diagnostics writes event-driven JSONL to <outDir>\\diagnostics\\yyyy-MM-dd.jsonl (UTC); disabled by default.");
         writer.WriteLine("    Stub/testing source option: [--rate 10]. It controls Stub source trades per second only; it does not throttle Binance websocket ingestion.");
         writer.WriteLine("    Default sink: file. Use --sink null to disable durable trade output intentionally.");
         writer.WriteLine("    S3 sink options: --s3Bucket my-bucket [--s3Prefix trades/raw] (env: QUANTA_CANDLE_S3_BUCKET, QUANTA_CANDLE_S3_PREFIX)");
@@ -172,6 +175,12 @@ public static class TradeRecorderCommand
             }
 
             var optionName = NormalizeOptionName(token);
+            if (optionName.Equals("diagnostics", StringComparison.OrdinalIgnoreCase))
+            {
+                result[optionName] = "true";
+                continue;
+            }
+
             if (!enumerator.MoveNext() || IsNamedOptionToken(enumerator.Current))
             {
                 throw new ArgumentException($"Option '{token}' requires a value.");

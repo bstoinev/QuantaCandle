@@ -22,15 +22,17 @@ public sealed class BinanceTradeSource : ITradeSource
     private static readonly JsonSerializerOptions _jsonOptions = new();
     private static readonly ExchangeId _binanceExchange = new("Binance");
     private readonly ILogMachina<BinanceTradeSource> _log;
+    private readonly ITradeRecorderDiagnostics? _diagnostics;
     private readonly BinanceTradeSourceOptions _options;
     private readonly Func<Instrument, ChannelWriter<TradeInfo>, CancellationToken, Task> _tradeProducer;
 
     /// <summary>
     /// Initializes the Binance live trade source.
     /// </summary>
-    public BinanceTradeSource(BinanceTradeSourceOptions options, ILogMachina<BinanceTradeSource> log)
-        : this(options, log, null)
+    public BinanceTradeSource(BinanceTradeSourceOptions options, ILogMachina<BinanceTradeSource> log, ITradeRecorderDiagnostics? diagnostics = null)
+        : this(options, log, tradeProducer: null)
     {
+        _diagnostics = diagnostics;
     }
 
     /// <summary>
@@ -229,6 +231,7 @@ public sealed class BinanceTradeSource : ITradeSource
 
     private async Task ProduceTradesAsync(Instrument instrument, ChannelWriter<TradeInfo> writer, CancellationToken cancellationToken)
     {
+        var connectedPreviously = false;
         var delay = _options.InitialReconnectDelay;
         var uri = BuildTradeStreamUri(instrument);
 
@@ -246,6 +249,12 @@ public sealed class BinanceTradeSource : ITradeSource
                 {
                     await ws.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
                     _log.Info($"Connected to Binance trade stream: {uri}");
+                    if (_diagnostics?.Enabled == true)
+                    {
+                        _diagnostics.Write(connectedPreviously ? "RECONNECTED" : "CONNECTED", new { exchange = Exchange.ToString(), instrument = instrument.ToString(), uri });
+                    }
+
+                    connectedPreviously = true;
 
                     delay = _options.InitialReconnectDelay;
 

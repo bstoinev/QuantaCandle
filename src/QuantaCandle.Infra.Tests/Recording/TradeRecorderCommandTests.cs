@@ -8,6 +8,23 @@ namespace QuantaCandle.Infra.Tests.Recording;
 public sealed class TradeRecorderCommandTests
 {
     [Fact]
+    public void DiagnosticsIsDisabledByDefault()
+    {
+        var options = TradeRecorderCommand.Parse(["BTCUSDT", "--exchange", "Stub"]);
+        Assert.False(options.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData("BTCUSDT", "--diagnostics", "--exchange", "Stub", "--outDir", "recordings")]
+    [InlineData("BTCUSDT", "--exchange", "Stub", "--outDir", "recordings", "--diagnostics")]
+    public void DiagnosticsFlagDoesNotConsumeNextOption(params string[] args)
+    {
+        var options = TradeRecorderCommand.Parse(args);
+        Assert.True(options.Diagnostics);
+        Assert.Equal("recordings", options.OutputDirectory);
+    }
+
+    [Fact]
     public void BindsFirstPositionalArgumentToInstrument()
     {
         var options = TradeRecorderCommand.Parse(

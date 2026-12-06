@@ -38,6 +38,9 @@ public static class TradeRecorderCompositionRoot
         container.RegisterSingleton<IConsoleKeyReader, SystemConsoleKeyReader>();
         container.RegisterSingleton<ConsoleCheckpointHotkeyListener>();
         container.RegisterSingleton<TradePipelineStats>();
+        container.RegisterSingleton(() => new TradeRecorderDiagnostics(options.Diagnostics, options.OutputDirectory,
+            container.GetInstance<IClock>(), container.GetInstance<TradePipelineStats>(), container.GetInstance<ILogMachina<TradeRecorderDiagnostics>>()));
+        container.RegisterSingleton<ITradeRecorderDiagnostics>(() => container.GetInstance<TradeRecorderDiagnostics>());
         container.RegisterSingleton<ITradeDeduplicator, InMemoryTradeDeduplicator>();
         container.RegisterSingleton<ITradeGapScanner, LocalFileTradeGapScanner>();
 
@@ -79,7 +82,7 @@ public static class TradeRecorderCompositionRoot
             container.RegisterSingleton<ITradeFinalizedFileDispatcher>(() => container.GetInstance<TradeSinkFileSimple>());
             container.RegisterSingleton<ITradeSnapshotFileDispatcher>(() => container.GetInstance<TradeSinkFileSimple>());
             container.RegisterSingleton<ITradeRecorderStartupTask>(() => new TradeFinalizedFileStartupDispatcher(fileOptions.OutputDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ILogMachina<TradeFinalizedFileStartupDispatcher>>()));
-            container.RegisterSingleton<ITradeCheckpointLifecycle>(() => new TradeScratchCheckpointLifecycle(container.GetInstance<IClock>(), fileOptions.OutputDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ITradeSnapshotFileDispatcher>(), container.GetInstance<IIngestionStateStore>(), container.GetInstance<ITradeGapScanner>(), GetOptionalInstance<ITradeGapHealer>(container), GetOptionalInstance<ITradeDayBoundaryResolver>(container), container.GetInstance<ILogMachina<TradeScratchCheckpointLifecycle>>()));
+            container.RegisterSingleton<ITradeCheckpointLifecycle>(() => new TradeScratchCheckpointLifecycle(container.GetInstance<IClock>(), fileOptions.OutputDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ITradeSnapshotFileDispatcher>(), container.GetInstance<IIngestionStateStore>(), container.GetInstance<ITradeGapScanner>(), GetOptionalInstance<ITradeGapHealer>(container), GetOptionalInstance<ITradeDayBoundaryResolver>(container), container.GetInstance<ILogMachina<TradeScratchCheckpointLifecycle>>(), container.GetInstance<TradeRecorderDiagnostics>()));
         }
         else if (tradeSinkRegistration.S3Options is not null)
         {
@@ -92,7 +95,7 @@ public static class TradeRecorderCompositionRoot
             container.RegisterSingleton<ITradeFinalizedFileDispatcher>(() => container.GetInstance<TradeSinkS3Simple>());
             container.RegisterSingleton<ITradeSnapshotFileDispatcher>(() => container.GetInstance<TradeSinkS3Simple>());
             container.RegisterSingleton<ITradeRecorderStartupTask>(() => new TradeFinalizedFileStartupDispatcher(s3Options.LocalRootDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ILogMachina<TradeFinalizedFileStartupDispatcher>>()));
-            container.RegisterSingleton<ITradeCheckpointLifecycle>(() => new TradeScratchCheckpointLifecycle(container.GetInstance<IClock>(), s3Options.LocalRootDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ITradeSnapshotFileDispatcher>(), container.GetInstance<IIngestionStateStore>(), container.GetInstance<ITradeGapScanner>(), GetOptionalInstance<ITradeGapHealer>(container), GetOptionalInstance<ITradeDayBoundaryResolver>(container), container.GetInstance<ILogMachina<TradeScratchCheckpointLifecycle>>()));
+            container.RegisterSingleton<ITradeCheckpointLifecycle>(() => new TradeScratchCheckpointLifecycle(container.GetInstance<IClock>(), s3Options.LocalRootDirectory, container.GetInstance<ITradeFinalizedFileDispatcher>(), container.GetInstance<ITradeSnapshotFileDispatcher>(), container.GetInstance<IIngestionStateStore>(), container.GetInstance<ITradeGapScanner>(), GetOptionalInstance<ITradeGapHealer>(container), GetOptionalInstance<ITradeDayBoundaryResolver>(container), container.GetInstance<ILogMachina<TradeScratchCheckpointLifecycle>>(), container.GetInstance<TradeRecorderDiagnostics>()));
         }
         else
         {

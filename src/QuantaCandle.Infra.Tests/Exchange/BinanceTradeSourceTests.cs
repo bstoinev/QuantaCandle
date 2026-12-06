@@ -16,6 +16,69 @@ namespace QuantaCandle.Infra.Tests.Exchange;
 public sealed class BinanceTradeSourceTests
 {
     [Fact]
+    public async Task DiagnosticsReportsOnlySuccessfulConnectionsAndReconnects()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TimeSpan.FromSeconds(10));
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = (System.Net.IPEndPoint)listener.LocalEndpoint;
+        var firstConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var diagnostics = new Mock<ITradeRecorderDiagnostics>();
+        diagnostics.SetupGet(value => value.Enabled).Returns(true);
+        diagnostics.Setup(value => value.Write(It.IsAny<string>(), It.IsAny<object?>(), It.IsAny<Exception?>()))
+            .Callback<string, object?, Exception?>((eventName, details, error) =>
+            {
+                if (eventName == "CONNECTED")
+                {
+                    firstConnected.TrySetResult();
+                }
+                else if (eventName == "RECONNECTED")
+                {
+                    reconnected.TrySetResult();
+                }
+            });
+        var source = new BinanceTradeSource(new BinanceTradeSourceOptions($"ws://127.0.0.1:{endpoint.Port}",
+            TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(10), 1024), CreateLogMoq().Object, diagnostics.Object);
+        await using var trades = source.GetLiveTrades(Instrument.Parse("BTC-USDT"), cancellation.Token).GetAsyncEnumerator(cancellation.Token);
+        var pendingTrade = trades.MoveNextAsync().AsTask();
+        using (var first = await listener.AcceptTcpClientAsync(cancellation.Token))
+        {
+            await AcceptHandshake(first);
+            await firstConnected.Task.WaitAsync(cancellation.Token);
+        }
+
+        using var second = await listener.AcceptTcpClientAsync(cancellation.Token);
+        await AcceptHandshake(second);
+        await reconnected.Task.WaitAsync(cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingTrade);
+        diagnostics.Verify(value => value.Write("CONNECTED", It.IsAny<object?>(), null), Times.Once);
+        diagnostics.Verify(value => value.Write("RECONNECTED", It.IsAny<object?>(), null), Times.Once);
+
+        async Task AcceptHandshake(System.Net.Sockets.TcpClient client)
+        {
+            var stream = client.GetStream();
+            using var reader = new StreamReader(stream, System.Text.Encoding.ASCII, leaveOpen: true);
+            string? key = null;
+            while (await reader.ReadLineAsync(cancellation.Token) is { Length: > 0 } line)
+            {
+                if (line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+                {
+                    key = line.Split(':', 2)[1].Trim();
+                }
+            }
+
+            Assert.NotNull(key);
+            var hash = System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+            var response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                + Convert.ToBase64String(hash) + "\r\n\r\n";
+            await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), cancellation.Token);
+        }
+    }
+
+    [Fact]
     public void LiveTradeMappingCarriesBuyerIsMakerFromWebSocketMessage()
     {
         var makerTrade = MapTrade("""{"e":"trade","E":1773352785119,"s":"BTCUSDT","t":31156021,"p":"70301.03000000","q":"0.00692000","T":1773352785118,"m":true}""");

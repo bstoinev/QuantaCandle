@@ -5,6 +5,7 @@ using LogMachina;
 using QuantaCandle.Core;
 using QuantaCandle.Core.Trading;
 using QuantaCandle.Infra.Storage;
+using QuantaCandle.Infra.Recording;
 
 namespace QuantaCandle.Infra.Pipeline;
 
@@ -20,7 +21,8 @@ public sealed class TradeScratchCheckpointLifecycle(
     ITradeGapScanner? tradeGapScanner,
     ITradeGapHealer? tradeGapHealer,
     ITradeDayBoundaryResolver? tradeDayBoundaryResolver,
-    ILogMachina<TradeScratchCheckpointLifecycle> log) : ITradeCheckpointLifecycle
+    ILogMachina<TradeScratchCheckpointLifecycle> log,
+    TradeRecorderDiagnostics? diagnostics = null) : ITradeCheckpointLifecycle
 {
     private readonly SemaphoreSlim _checkpointGate = new(1, 1);
     private readonly HashSet<(ExchangeId Exchange, Instrument Symbol, DateOnly UtcDate)> _dispatchedDays = [];
@@ -28,6 +30,7 @@ public sealed class TradeScratchCheckpointLifecycle(
     private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol), List<TradeInfo>> _pendingTradesByInstrument = [];
     private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol), InstrumentScratchState> _scratchStatesByInstrument = [];
     private readonly TradeScratchReplayFilter _replayFilter = new();
+    private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol, DateOnly UtcDate), RolloverDiagnosticContext> _rolloverDiagnostics = [];
     private Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice>? _checkpointSlices;
     private IReadOnlyList<ActiveScratchSnapshotContext> _lastCheckpointSnapshotContexts = [];
 
@@ -70,6 +73,8 @@ public sealed class TradeScratchCheckpointLifecycle(
     private async ValueTask<bool> PersistCheckpoint(bool retainLatestTrade, CancellationToken cancellationToken)
     {
         await _checkpointGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var measurement = diagnostics?.Capture();
+        Exception? checkpointError = null;
         try
         {
             var retrying = _checkpointSlices is not null;
@@ -81,6 +86,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         }
         catch (Exception exception)
         {
+            checkpointError = exception;
             log.Warn("Trade checkpoint did not complete; pending trades remain available for retry.");
             log.Error(exception);
             log.Debug($"Trade checkpoint failure: retainLatestTrade={retainLatestTrade}, localRoot={localRootDirectory}.");
@@ -93,6 +99,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         }
         finally
         {
+            EmitCheckpointDiagnostic(measurement, checkpointError);
             _checkpointGate.Release();
         }
 
@@ -152,6 +159,7 @@ public sealed class TradeScratchCheckpointLifecycle(
             ApplyCheckpointSlices(checkpointSlices);
             _checkpointSlices = null;
             _dispatchedDays.Clear();
+            _rolloverDiagnostics.Clear();
             _lastCheckpointSnapshotContexts = checkpointSnapshotContexts;
         }
     }
@@ -349,6 +357,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         CancellationToken cancellationToken)
     {
         var missingTrades = await _replayFilter.FindMissing(scratchPath, trades, cancellationToken).ConfigureAwait(false);
+        var previousSize = diagnostics?.Enabled == true ? TradeRecorderDiagnostics.FileSize(scratchPath) ?? 0 : 0;
         log.Info($"Trade scratch checkpoint append: instrument={instrument}, path={scratchPath}, tradeCount={missingTrades.Length}.");
         await TradeJsonlFile.AppendTrades(scratchPath, missingTrades, cancellationToken).ConfigureAwait(false);
         _replayFilter.RecordAppend(scratchPath, missingTrades);
@@ -356,6 +365,74 @@ public sealed class TradeScratchCheckpointLifecycle(
         {
             using var stream = new FileStream(scratchPath, FileMode.Open, FileAccess.Write, FileShare.None);
             stream.Flush(flushToDisk: true);
+        }
+
+        if (diagnostics?.Enabled == true)
+        {
+            RecordDiagnosticAppend(trades, missingTrades.Length, Math.Max(0, (TradeRecorderDiagnostics.FileSize(scratchPath) ?? previousSize) - previousSize));
+        }
+    }
+
+    /// <summary>
+    /// Reports pending checkpoint ownership and scratch metadata without reading trade payloads.
+    /// </summary>
+    private void EmitCheckpointDiagnostic(TradeRecorderDiagnostics.Measurement? before, Exception? error)
+    {
+        if (diagnostics?.Enabled == true)
+        {
+            try
+            {
+                long pending;
+                (ExchangeId Exchange, Instrument Symbol)[] instruments;
+                lock (_gate)
+                {
+                    pending = _pendingTradesByInstrument.Sum(pair => (long)pair.Value.Count)
+                        - (_checkpointSlices?.Values.Sum(slice => (long)(slice.KnownDurableTrades?.Count ?? 0)) ?? 0);
+                    instruments = _pendingTradesByInstrument.Keys.ToArray();
+                }
+
+                var scratchFiles = instruments.Select(instrument => new
+                {
+                    exchange = instrument.Exchange.ToString(),
+                    instrument = instrument.Symbol.ToString(),
+                    sizeBytes = TradeRecorderDiagnostics.FileSize(TradeLocalDailyFilePath.BuildScratch(localRootDirectory, instrument.Exchange, instrument.Symbol)),
+                }).ToArray();
+                diagnostics.CompleteCheckpoint(before, Math.Max(0, pending), scratchFiles, error);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tracks recognized durable identities only within the existing in-flight checkpoint, never on live ingestion.
+    /// </summary>
+    private void RecordDiagnosticAppend(IReadOnlyList<TradeInfo> trades, int appendedCount, long appendedBytes)
+    {
+        if (diagnostics?.Enabled == true)
+        {
+            try
+            {
+                diagnostics.RecordDurableAppend(appendedCount, appendedBytes);
+                var newlyRecognized = 0;
+                foreach (var trade in trades)
+                {
+                    if (_checkpointSlices?.TryGetValue((trade.Key.Exchange, trade.Key.Symbol), out var slice) == true)
+                    {
+                        slice.KnownDurableTrades ??= [];
+                        if (slice.KnownDurableTrades.Add(trade.Key))
+                        {
+                            newlyRecognized++;
+                        }
+                    }
+                }
+
+                diagnostics.RecordAlreadyDurable(Math.Max(0, newlyRecognized - appendedCount));
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 
@@ -373,6 +450,11 @@ public sealed class TradeScratchCheckpointLifecycle(
         {
             if (_dispatchedDays.Contains((exchange, instrument, day.Key)))
             {
+                if (diagnostics?.Enabled == true)
+                {
+                    RecordDiagnosticAppend(day.ToArray(), 0, 0);
+                }
+
                 continue;
             }
 
@@ -388,6 +470,10 @@ public sealed class TradeScratchCheckpointLifecycle(
                 }
 
                 await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath, cancellationToken).ConfigureAwait(false);
+                if (diagnostics?.Enabled == true)
+                {
+                    RecordDiagnosticAppend(day.ToArray(), 0, 0);
+                }
             }
             else
             {
@@ -399,6 +485,46 @@ public sealed class TradeScratchCheckpointLifecycle(
     }
 
     private async Task<string> FinalizeScratchAsync(
+        ExchangeId exchange,
+        Instrument instrument,
+        DateOnly utcDate,
+        string scratchPath,
+        CancellationToken cancellationToken)
+    {
+        var started = diagnostics?.Capture();
+        string result;
+        try
+        {
+            result = await FinalizeScratchCore(exchange, instrument, utcDate, scratchPath, cancellationToken).ConfigureAwait(false);
+            if (diagnostics?.Enabled == true)
+            {
+                _rolloverDiagnostics[(exchange, instrument, utcDate)] = new RolloverDiagnosticContext(started?.Timestamp,
+                    TradeRecorderDiagnostics.FileSize(result), tradeGapHealer is null || tradeGapScanner is null ? "notConfigured"
+                        : result.EndsWith(".partial.jsonl", StringComparison.OrdinalIgnoreCase) ? "partial" : "complete");
+            }
+        }
+        catch (Exception exception)
+        {
+            if (diagnostics?.Enabled == true)
+            {
+                diagnostics.Write("ROLLOVER_FAILED", new
+                {
+                    exchange = exchange.ToString(),
+                    instrument = instrument.ToString(),
+                    utcDate,
+                    durationMs = started is null ? (double?)null : System.Diagnostics.Stopwatch.GetElapsedTime(started.Timestamp).TotalMilliseconds,
+                }, exception);
+            }
+            throw;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Moves and heals the completed UTC day using the existing persistence flow.
+    /// </summary>
+    private async Task<string> FinalizeScratchCore(
         ExchangeId exchange,
         Instrument instrument,
         DateOnly utcDate,
@@ -436,8 +562,33 @@ public sealed class TradeScratchCheckpointLifecycle(
         string finalizedPath,
         CancellationToken cancellationToken)
     {
-        await tradeFinalizedFileDispatcher.DispatchAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
-        _dispatchedDays.Add((exchange, instrument, utcDate));
+        Exception? dispatchError = null;
+        try
+        {
+            await tradeFinalizedFileDispatcher.DispatchAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
+            _dispatchedDays.Add((exchange, instrument, utcDate));
+        }
+        catch (Exception exception)
+        {
+            dispatchError = exception;
+            throw;
+        }
+        finally
+        {
+            if (diagnostics?.Enabled == true)
+            {
+                _rolloverDiagnostics.TryGetValue((exchange, instrument, utcDate), out var context);
+                diagnostics.Write(dispatchError is null ? "ROLLOVER_COMPLETED" : "ROLLOVER_FAILED", new
+                {
+                    exchange = exchange.ToString(),
+                    instrument = instrument.ToString(),
+                    utcDate,
+                    durationMs = context?.Started is null ? (double?)null : System.Diagnostics.Stopwatch.GetElapsedTime(context.Started.Value).TotalMilliseconds,
+                    finalizedSizeBytes = context?.FinalizedSizeBytes ?? TradeRecorderDiagnostics.FileSize(finalizedPath),
+                    healingOutcome = context?.HealingOutcome ?? "recoveredFinalizedFile",
+                }, dispatchError);
+            }
+        }
     }
 
     private async Task RecordCurrentBatchGapsAsync(
@@ -758,12 +909,22 @@ public sealed class TradeScratchCheckpointLifecycle(
     }
 
     /// <summary>
+    /// Retains only per-day rollover measurements until the in-flight checkpoint is acknowledged.
+    /// </summary>
+    private sealed record RolloverDiagnosticContext(long? Started, long? FinalizedSizeBytes, string HealingOutcome);
+
+    /// <summary>
     /// Describes the trades that should be appended to a scratch checkpoint file for one instrument.
     /// </summary>
     private sealed class TradeCheckpointSlice(
         int persistedTradeCount,
         IReadOnlyList<TradeInfo> tradesToPersist)
     {
+        /// <summary>
+        /// Gets or sets batch-bounded diagnostic identities recognized as durable before checkpoint acknowledgment.
+        /// </summary>
+        public HashSet<TradeKey>? KnownDurableTrades { get; set; }
+
         /// <summary>
         /// Gets or sets whether the pre-persistence baseline has been captured, including an empty baseline.
         /// </summary>

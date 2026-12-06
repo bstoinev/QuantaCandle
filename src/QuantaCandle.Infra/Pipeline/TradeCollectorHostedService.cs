@@ -16,7 +16,8 @@ public sealed class TradeCollectorHostedService(
     ITradeSource tradeSource,
     ITradeRecorderStartupTask tradeRecorderStartupTask,
     TradeIngestWorker ingestWorker,
-    ILogMachina<TradeCollectorHostedService> log) : BackgroundService
+    ILogMachina<TradeCollectorHostedService> log,
+    ITradeRecorderDiagnostics? diagnostics = null) : BackgroundService
 {
     private readonly CancellationTokenSource _shutdownAbort = new();
 
@@ -32,11 +33,35 @@ public sealed class TradeCollectorHostedService(
             _shutdownAbort.Cancel();
             log.Warn("Trade shutdown deadline expired; drain and persistence were aborted and may be incomplete.");
             log.Debug($"Trade shutdown abort: instrumentCount={options.Instruments.Count}.");
+            diagnostics?.Write("SHUTDOWN_FAILED", error: new OperationCanceledException("The host shutdown deadline expired.", cancellationToken));
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        diagnostics?.Write("STARTUP");
+        try
+        {
+            await ExecuteRecorder(stoppingToken).ConfigureAwait(false);
+            diagnostics?.Write("SHUTDOWN_COMPLETED");
+        }
+        catch (Exception exception)
+        {
+            diagnostics?.Write("SHUTDOWN_FAILED", error: exception);
+            if (exception is not OperationCanceledException)
+            {
+                diagnostics?.Write("FATAL_ERROR", error: exception);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs startup discovery, collectors, and ingestion until draining completes or the runtime fails.
+    /// </summary>
+    private async Task ExecuteRecorder(CancellationToken stoppingToken)
     {
         await tradeRecorderStartupTask.Run(tradeSource.Exchange, options.Instruments, stoppingToken).ConfigureAwait(false);
 
@@ -187,11 +212,18 @@ public sealed class TradeCollectorHostedService(
     private async Task CollectInstrument(Instrument instrument, ChannelWriter<TradeInfo> writer, CancellationToken stoppingToken)
     {
         TimeSpan delay = retryOptions.InitialDelay;
+        var connectedPreviously = false;
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                if (tradeSource.Exchange.ToString() == "Stub" && diagnostics?.Enabled == true)
+                {
+                    diagnostics.Write(connectedPreviously ? "RECONNECTED" : "CONNECTED", new { exchange = "Stub", instrument = instrument.ToString() });
+                    connectedPreviously = true;
+                }
+
                 await foreach (TradeInfo trade in tradeSource.GetLiveTrades(instrument, stoppingToken))
                 {
                     await writer.WriteAsync(trade, stoppingToken).ConfigureAwait(false);

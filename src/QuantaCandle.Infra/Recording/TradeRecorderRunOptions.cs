@@ -11,4 +11,6 @@ public sealed record TradeRecorderRunOptions(
     CollectorOptions CollectorOptions,
     RetryOptions RetryOptions,
     TradeRecorderSourceRegistration SourceRegistration,
-    TradeRecorderSinkRegistration SinkRegistration);
+    TradeRecorderSinkRegistration SinkRegistration,
+    bool Diagnostics = false,
+    string OutputDirectory = "trade-data");
