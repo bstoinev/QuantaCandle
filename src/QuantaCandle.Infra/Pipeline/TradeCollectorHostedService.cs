@@ -33,28 +33,52 @@ public sealed class TradeCollectorHostedService(
             _shutdownAbort.Cancel();
             log.Warn("Trade shutdown deadline expired; drain and persistence were aborted and may be incomplete.");
             log.Debug($"Trade shutdown abort: instrumentCount={options.Instruments.Count}.");
-            diagnostics?.Write("SHUTDOWN_FAILED", error: new OperationCanceledException("The host shutdown deadline expired.", cancellationToken));
+            ReportDiagnostic("SHUTDOWN_FAILED", error: new OperationCanceledException("The host shutdown deadline expired.", cancellationToken));
             cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        if (ExecuteTask is not null)
+        {
+            await ExecuteTask.ConfigureAwait(false);
         }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        diagnostics?.Write("STARTUP");
+        ReportDiagnostic("STARTUP");
         try
         {
             await ExecuteRecorder(stoppingToken).ConfigureAwait(false);
-            diagnostics?.Write("SHUTDOWN_COMPLETED");
+            ReportDiagnostic("SHUTDOWN_COMPLETED");
+        }
+        catch (OperationCanceledException exception) when (stoppingToken.IsCancellationRequested
+            && !_shutdownAbort.IsCancellationRequested && exception.CancellationToken == stoppingToken)
+        {
+            ReportDiagnostic("SHUTDOWN_COMPLETED");
         }
         catch (Exception exception)
         {
-            diagnostics?.Write("SHUTDOWN_FAILED", error: exception);
-            if (exception is not OperationCanceledException)
+            ReportDiagnostic("SHUTDOWN_FAILED", error: exception);
+            if (exception is not OperationCanceledException || !_shutdownAbort.IsCancellationRequested)
             {
-                diagnostics?.Write("FATAL_ERROR", error: exception);
+                ReportDiagnostic("FATAL_ERROR", error: exception);
             }
 
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Keeps diagnostic callback failures from masking the original runtime or persistence failure.
+    /// </summary>
+    private void ReportDiagnostic(string eventName, object? details = null, Exception? error = null)
+    {
+        try
+        {
+            diagnostics?.Write(eventName, details, error);
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -220,7 +244,7 @@ public sealed class TradeCollectorHostedService(
             {
                 if (tradeSource.Exchange.ToString() == "Stub" && diagnostics?.Enabled == true)
                 {
-                    diagnostics.Write(connectedPreviously ? "RECONNECTED" : "CONNECTED", new { exchange = "Stub", instrument = instrument.ToString() });
+                    ReportDiagnostic(connectedPreviously ? "RECONNECTED" : "CONNECTED", new { exchange = "Stub", instrument = instrument.ToString() });
                     connectedPreviously = true;
                 }
 

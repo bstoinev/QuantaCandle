@@ -332,7 +332,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         }
 
         log.Info($"Trade scratch checkpoint recovery: instrument={instrument}, path={scratchPath}.");
-        var metadata = await TradeJsonlFile.TryReadScratchCheckpointMetadata(scratchPath, cancellationToken).ConfigureAwait(false);
+        var metadata = await TradeJsonlFile.TryReadScratchCheckpointMetadata(scratchPath, cancellationToken, log.Warn).ConfigureAwait(false);
         if (metadata is null)
         {
             log.Warn($"Trade scratch checkpoint recovery found an empty scratch file: instrument={instrument}, path={scratchPath}.");

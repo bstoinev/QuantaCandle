@@ -141,8 +141,10 @@ public sealed class TradeCollectorHostedServiceTests
         }
     }
 
-    [Fact]
-    public async Task ShutdownPersistenceFailureFaultsHostedService()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownPersistenceFailureFaultsHostedService(bool diagnosticsThrows)
     {
         var options = new CollectorOptions(["BTC-USDT"], 10, 1, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
         var source = new RuntimeFailureObservingTradeSource();
@@ -151,12 +153,20 @@ public sealed class TradeCollectorHostedServiceTests
         lifecycle.Setup(value => value.TrackAppendedTrades(It.IsAny<IReadOnlyList<TradeInfo>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(1);
         lifecycle.Setup(value => value.FlushOnShutdown(It.IsAny<CancellationToken>())).Throws(failure);
+        var diagnostics = new Mock<ITradeRecorderDiagnostics>();
+        if (diagnosticsThrows)
+        {
+            diagnostics.Setup(value => value.Write(It.IsAny<string>(), It.IsAny<object?>(), It.IsAny<Exception?>()))
+                .Throws(new InvalidOperationException("Diagnostic logging failed"));
+        }
+
         var worker = CreateWorker(options, new InMemoryIngestionStateStore(), new CheckpointSignal(), lifecycle.Object, 1024, out _, out _);
         using var service = new TradeCollectorHostedService(options, new RetryOptions(TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(10)),
-            source, new NullTradeRecorderStartupTask(), worker, Mock.Of<ILogMachina<TradeCollectorHostedService>>());
+            source, new NullTradeRecorderStartupTask(), worker, Mock.Of<ILogMachina<TradeCollectorHostedService>>(), diagnostics.Object);
         await service.StartAsync(TestContext.Current.CancellationToken);
         await source.CollectionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
-        await service.StopAsync(TestContext.Current.CancellationToken);
+        var stopFailure = await Assert.ThrowsAsync<IOException>(() => service.StopAsync(TestContext.Current.CancellationToken));
+        Assert.Same(failure, stopFailure);
         var exception = await Assert.ThrowsAsync<IOException>(() => service.ExecuteTask!);
         Assert.Same(failure, exception);
     }

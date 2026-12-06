@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 
 using QuantaCandle.Core.Trading;
+using QuantaCandle.Infra.Storage;
 
 namespace QuantaCandle.Infra;
 
@@ -238,6 +239,11 @@ public static class TradeJsonlFile
 
     private static async Task<ResumeBoundary?> TryReadLatestResumeBoundaryFromFile(string path, string origin, CancellationToken cancellationToken)
     {
+        if (origin == "LatestScratchFile")
+        {
+            await TryReadScratchCheckpointMetadata(path, cancellationToken).ConfigureAwait(false);
+        }
+
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var reader = new StreamReader(stream);
 
@@ -246,49 +252,15 @@ public static class TradeJsonlFile
     }
 
     /// <summary>
-    /// Reads only the scratch checkpoint metadata needed to resume rollover after restart.
+    /// Validates scratch records for recovery, backing up and repairing a provably incomplete EOF suffix before returning rollover metadata.
     /// </summary>
-    public static async Task<ScratchCheckpointMetadata?> TryReadScratchCheckpointMetadata(string path, CancellationToken cancellationToken)
+    public static async Task<ScratchCheckpointMetadata?> TryReadScratchCheckpointMetadata(string path, CancellationToken cancellationToken, Action<string>? reportRecovery = null)
     {
         ScratchCheckpointMetadata? result = null;
 
-        if (!File.Exists(path))
+        if (File.Exists(path))
         {
-            return result;
-        }
-
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using var reader = new StreamReader(stream);
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (line is null)
-            {
-                break;
-            }
-
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                continue;
-            }
-
-            using var document = JsonDocument.Parse(line);
-            var root = document.RootElement;
-            var exchange = new ExchangeId(root.GetProperty("exchange").GetString() ?? string.Empty);
-            var instrument = Instrument.Parse(root.GetProperty("instrument").GetString() ?? string.Empty);
-            var tradeId = root.GetProperty("tradeId").GetString() ?? string.Empty;
-            var timestamp = root.GetProperty("timestamp").GetDateTimeOffset();
-            var price = root.GetProperty("price").GetDecimal();
-            var quantity = root.GetProperty("quantity").GetDecimal();
-            var buyerIsMaker = root.GetProperty("isBuyerMaker").GetBoolean();
-            var key = new TradeKey(exchange, instrument, tradeId);
-            var lastRecordedTrade = new TradeInfo(key, timestamp, price, quantity, buyerIsMaker);
-            var activeScratchUtcDate = DateOnly.FromDateTime(timestamp.UtcDateTime);
-
-            result = new ScratchCheckpointMetadata(activeScratchUtcDate, lastRecordedTrade);
+            result = await TradeScratchFileRecovery.Read(path, reportRecovery, cancellationToken).ConfigureAwait(false);
         }
 
         return result;

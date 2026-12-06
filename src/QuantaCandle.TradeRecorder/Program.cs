@@ -10,7 +10,15 @@ using QuantaCandle.Infra.Recording;
 
 using SimpleInjector;
 
-return await Run(args).ConfigureAwait(false);
+try
+{
+    return await Run(args).ConfigureAwait(false);
+}
+catch (Exception exception)
+{
+    Console.Error.WriteLine(exception);
+    return 1;
+}
 
 static async Task<int> Run(string[] args)
 {
@@ -77,20 +85,40 @@ static async Task<int> Run(string[] args)
         log.Info("Press Ctrl+C to shut down.");
     });
 
-    await host.StartAsync(stopCts.Token).ConfigureAwait(false);
-
+    Exception? failure = null;
     try
     {
+        await host.StartAsync(stopCts.Token).ConfigureAwait(false);
         await host.WaitForShutdownAsync(stopCts.Token).ConfigureAwait(false);
     }
-    catch (OperationCanceledException)
+    catch (OperationCanceledException) when (stopCts.IsCancellationRequested)
     {
         Console.WriteLine($"Trade recorder is shutting down...");
     }
+    catch (Exception exception)
+    {
+        failure = exception;
+    }
     finally
     {
-        await host.StopAsync(CancellationToken.None).ConfigureAwait(false);
-        await AwaitHotkeyListener(hotkeyListenerTask).ConfigureAwait(false);
+        stopCts.Cancel();
+        try
+        {
+            await host.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure ??= exception;
+        }
+
+        try
+        {
+            await AwaitHotkeyListener(hotkeyListenerTask).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure ??= exception;
+        }
     }
 
     var stats = ioc.GetInstance<TradePipelineStats>();
@@ -98,9 +126,31 @@ static async Task<int> Run(string[] args)
 
     log.Info(msg);
 
-    log.Info("Trade Recorder execution completed successfully.");
+    var result = 0;
+    if (failure is null)
+    {
+        log.Info("Trade Recorder execution completed successfully.");
+    }
+    else
+    {
+        try
+        {
+            var diagnostics = ioc.GetInstance<TradeRecorderDiagnostics>();
+            diagnostics.Write("SHUTDOWN_FAILED", error: failure);
+            diagnostics.Write("FATAL_ERROR", error: failure);
+        }
+        catch (Exception)
+        {
+        }
 
-    return 0;
+        log.Warn("Trade Recorder execution failed; trade persistence may be incomplete.");
+        log.Error(failure);
+        log.Debug($"Trade recorder failed: outputDirectory={runOptions.OutputDirectory}.");
+        Console.Error.WriteLine(failure);
+        result = 1;
+    }
+
+    return result;
 }
 
 static async Task AwaitHotkeyListener(Task hotkeyListenerTask)

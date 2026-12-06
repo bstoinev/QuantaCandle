@@ -29,6 +29,7 @@
     <ItemGroup>
         <ProjectReference Include="..\QuantaCandle.Infra\QuantaCandle.Infra.csproj" />
         <ProjectReference Include="..\QuantaCandle.Exchange.Binance\QuantaCandle.Exchange.Binance.csproj" />
+        <ProjectReference Include="..\QuantaCandle.TradeRecorder\QuantaCandle.TradeRecorder.csproj" ReferenceOutputAssembly="false" />
     </ItemGroup>
 
 </Project>
