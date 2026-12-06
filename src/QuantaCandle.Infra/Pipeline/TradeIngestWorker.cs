@@ -7,6 +7,9 @@ using QuantaCandle.Infra.Options;
 
 namespace QuantaCandle.Infra.Pipeline;
 
+/// <summary>
+/// Drains accepted trades into checkpoint ownership and publishes in-memory ingestion progress.
+/// </summary>
 public sealed class TradeIngestWorker(
     IIngestionStateStore ingestionStateStore,
     ICheckpointSignal checkpointSignal,
@@ -16,7 +19,10 @@ public sealed class TradeIngestWorker(
     TradePipelineStats stats,
     ILogMachina<TradeIngestWorker> log)
 {
-    public async Task Run(ChannelReader<TradeInfo> reader, CollectorOptions options, CancellationToken stoppingToken)
+    /// <summary>
+    /// Drains on normal cancellation, but honors an explicit abort deadline during final persistence.
+    /// </summary>
+    public async Task Run(ChannelReader<TradeInfo> reader, CollectorOptions options, CancellationToken stoppingToken, CancellationToken shutdownAbortToken = default)
     {
         Task<bool>? waitToReadTask = null;
 
@@ -99,6 +105,7 @@ public sealed class TradeIngestWorker(
         {
             while (reader.TryRead(out TradeInfo trade))
             {
+                shutdownAbortToken.ThrowIfCancellationRequested();
                 stats.OnTradeReceived(trade.Timestamp);
 
                 if (!deduplicator.TryAccept(trade.Key))
@@ -110,12 +117,12 @@ public sealed class TradeIngestWorker(
                 batch.Add(trade);
                 if (batch.Count >= options.BatchSize)
                 {
-                    await FlushBatch(batch, CancellationToken.None).ConfigureAwait(false);
+                    await FlushBatch(batch, shutdownAbortToken).ConfigureAwait(false);
                 }
             }
 
-            await FlushBatch(batch, CancellationToken.None).ConfigureAwait(false);
-            await FlushSinkOnShutdown(CancellationToken.None).ConfigureAwait(false);
+            await FlushBatch(batch, shutdownAbortToken).ConfigureAwait(false);
+            await FlushSinkOnShutdown(shutdownAbortToken).ConfigureAwait(false);
         }
     }
 
@@ -126,6 +133,7 @@ public sealed class TradeIngestWorker(
         if (batch.Count != 0)
         {
             var snapshot = batch.ToArray();
+            result = await tradeCheckpointLifecycle.TrackAppendedTrades(snapshot, cancellationToken).ConfigureAwait(false);
             batch.Clear();
             stats.OnBatchFlushed(snapshot.Length);
 
@@ -140,8 +148,6 @@ public sealed class TradeIngestWorker(
             {
                 await ingestionStateStore.SetWatermarkAsync(kvp.Key.Exchange, kvp.Key.Symbol, kvp.Value, cancellationToken).ConfigureAwait(false);
             }
-
-            result = await tradeCheckpointLifecycle.TrackAppendedTrades(snapshot, cancellationToken).ConfigureAwait(false);
         }
 
         return result;

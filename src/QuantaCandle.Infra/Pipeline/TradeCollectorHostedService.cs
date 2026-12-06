@@ -7,6 +7,9 @@ using QuantaCandle.Infra.Options;
 
 namespace QuantaCandle.Infra.Pipeline;
 
+/// <summary>
+/// Coordinates live collectors and drains their channels before completing graceful shutdown persistence.
+/// </summary>
 public sealed class TradeCollectorHostedService(
     CollectorOptions options,
     RetryOptions retryOptions,
@@ -15,6 +18,24 @@ public sealed class TradeCollectorHostedService(
     TradeIngestWorker ingestWorker,
     ILogMachina<TradeCollectorHostedService> log) : BackgroundService
 {
+    private readonly CancellationTokenSource _shutdownAbort = new();
+
+    /// <summary>
+    /// Uses the host shutdown deadline as an explicit abort boundary while allowing the normal channel drain to complete.
+    /// </summary>
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        using var registration = cancellationToken.Register(() => _shutdownAbort.Cancel());
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            _shutdownAbort.Cancel();
+            log.Warn("Trade shutdown deadline expired; drain and persistence were aborted and may be incomplete.");
+            log.Debug($"Trade shutdown abort: instrumentCount={options.Instruments.Count}.");
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await tradeRecorderStartupTask.Run(tradeSource.Exchange, options.Instruments, stoppingToken).ConfigureAwait(false);
@@ -28,7 +49,7 @@ public sealed class TradeCollectorHostedService(
         {
             var channel = BoundedChannelFactory.CreateTradeChannel(options.ChannelCapacity);
             var collectorTask = CollectInstrument(instrument, channel.Writer, collectorToken);
-            var ingestTask = ingestWorker.Run(channel.Reader, options, stoppingToken);
+            var ingestTask = ingestWorker.Run(channel.Reader, options, _shutdownAbort.Token, _shutdownAbort.Token);
             pipelines.Add((channel, collectorTask, ingestTask));
         }
 
@@ -120,8 +141,10 @@ public sealed class TradeCollectorHostedService(
             channel.Writer.TryComplete();
         }
 
-        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.CollectorTask), "Collector task failed during cleanup after a fatal runtime error.").ConfigureAwait(false);
-        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.IngestTask).Where(task => task != failedTask), "Ingest worker failed during cleanup after a fatal runtime error.").ConfigureAwait(false);
+        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.CollectorTask), "Collector task failed during cleanup after a fatal runtime error.")
+            .WaitAsync(_shutdownAbort.Token).ConfigureAwait(false);
+        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.IngestTask).Where(task => task != failedTask), "Ingest worker failed during cleanup after a fatal runtime error.")
+            .WaitAsync(_shutdownAbort.Token).ConfigureAwait(false);
 
         ExceptionDispatchInfo.Capture(fatalException).Throw();
     }
@@ -132,14 +155,20 @@ public sealed class TradeCollectorHostedService(
     {
         collectorCts.Cancel();
 
-        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.CollectorTask), "Collector task failed during shutdown.").ConfigureAwait(false);
-
-        foreach ((Channel<TradeInfo> channel, _, _) in pipelines)
+        try
         {
-            channel.Writer.TryComplete();
+            await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.CollectorTask), "Collector task failed during shutdown.")
+                .WaitAsync(_shutdownAbort.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach ((Channel<TradeInfo> channel, _, _) in pipelines)
+            {
+                channel.Writer.TryComplete();
+            }
         }
 
-        await AwaitTasksForCleanup(pipelines.Select(static pipeline => pipeline.IngestTask), "Ingest worker failed during shutdown.").ConfigureAwait(false);
+        await Task.WhenAll(pipelines.Select(static pipeline => pipeline.IngestTask)).WaitAsync(_shutdownAbort.Token).ConfigureAwait(false);
     }
 
     private async Task AwaitTasksForCleanup(IEnumerable<Task> tasks, string warningMessage)

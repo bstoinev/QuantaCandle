@@ -157,6 +157,9 @@ public static class TradeJsonlFile
             cancellationToken.ThrowIfCancellationRequested();
             await writer.WriteLineAsync(SerializeTrade(trade)).ConfigureAwait(false);
         }
+
+        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+        stream.Flush(flushToDisk: true);
     }
 
     /// <summary>

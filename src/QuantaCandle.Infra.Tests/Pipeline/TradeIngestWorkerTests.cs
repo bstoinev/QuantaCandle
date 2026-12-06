@@ -10,8 +10,38 @@ using QuantaCandle.Infra.Pipeline;
 
 namespace QuantaCandle.Infra.Tests.Pipeline;
 
+/// <summary>
+/// Verifies ingestion batching, checkpoint triggers, and shutdown ownership transfer.
+/// </summary>
 public sealed class TradeIngestWorkerTests
 {
+    [Fact]
+    public async Task CancelledBatchHandoffIsRetriedDuringShutdownBeforePublishingWatermark()
+    {
+        var options = CreateOptions(batchSize: 1);
+        using var stopping = new CancellationTokenSource();
+        var lifecycle = new Mock<ITradeCheckpointLifecycle>();
+        var stateStore = new Mock<IIngestionStateStore>();
+        lifecycle.SetupSequence(value => value.TrackAppendedTrades(It.IsAny<IReadOnlyList<TradeInfo>>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                stopping.Cancel();
+                throw new OperationCanceledException(stopping.Token);
+            })
+            .ReturnsAsync(1);
+        lifecycle.Setup(value => value.FlushOnShutdown(It.IsAny<CancellationToken>())).Returns(ValueTask.CompletedTask);
+        stateStore.Setup(value => value.SetWatermarkAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<TradeWatermark>(),
+                It.IsAny<CancellationToken>())).Returns(ValueTask.CompletedTask);
+        var worker = CreateWorker(options, stateStore.Object, new CheckpointSignal(), lifecycle.Object, 1024, out var stats, out _);
+        var channel = Channel.CreateUnbounded<TradeInfo>();
+        await channel.Writer.WriteAsync(CreateTrade("1", options.Instruments[0], DateTimeOffset.UtcNow), TestContext.Current.CancellationToken);
+        await worker.Run(channel.Reader, options, stopping.Token);
+        lifecycle.Verify(value => value.TrackAppendedTrades(It.IsAny<IReadOnlyList<TradeInfo>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        stateStore.Verify(value => value.SetWatermarkAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<TradeWatermark>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(1, stats.GetSnapshot().TradesWritten);
+    }
+
     [Fact]
     public async Task FlushesWhenBatchSizeIsReached()
     {

@@ -19,6 +19,121 @@ public sealed class TradeScratchCheckpointLifecycleTests
     private static readonly ExchangeId StubExchange = new("Stub");
 
     [Fact]
+    public async Task GapSplitAcrossNormalCheckpointAndShutdownIsRecorded()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, store, _) = CreateLifecycle(localRoot);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            await lifecycle.TrackAppendedTrades([CreateTrade("1", timestamp), CreateTrade("3", timestamp.AddSeconds(1))], CancellationToken.None);
+            await lifecycle.CheckpointActive(CancellationToken.None);
+            Assert.Empty(await store.GetGapsAsync(StubExchange, Instrument.Parse("BTC-USDT"), CancellationToken.None));
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var gap = Assert.Single(await store.GetGapsAsync(StubExchange, Instrument.Parse("BTC-USDT"), CancellationToken.None));
+            Assert.Equal(new MissingTradeIdRange(2, 2), gap.MissingTradeIds);
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    /// <summary>
+    /// Poisons a persisted prefix at unchanged length so any historical row parsing during new checkpoints fails.
+    /// </summary>
+    [Fact]
+    public async Task NormalCheckpointsDoNotRereadGrowingScratchHistory()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            var trades = Enumerable.Range(1, 1001).Select(index => CreateTrade(index.ToString(), timestamp)).ToArray();
+            await lifecycle.TrackAppendedTrades(trades, CancellationToken.None);
+            await lifecycle.CheckpointActive(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            using (var prefix = new FileStream(path, FileMode.Open, FileAccess.Write))
+            {
+                prefix.WriteByte((byte)'!');
+            }
+
+            foreach (var index in Enumerable.Range(1002, 20))
+            {
+                await lifecycle.TrackAppendedTrades([CreateTrade(index.ToString(), timestamp)], CancellationToken.None);
+                await lifecycle.CheckpointActive(CancellationToken.None);
+            }
+
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            using (var prefix = new FileStream(path, FileMode.Open, FileAccess.Write))
+            {
+                prefix.WriteByte((byte)'{');
+            }
+
+            Assert.Equal(1021, (await TradeJsonlFile.ReadTrades(path, CancellationToken.None)).Count);
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Theory]
+    [InlineData("1", "3", "2")]
+    [InlineData("alpha", "gamma", "beta")]
+    public async Task OutOfOrderReplayPreservesUnseenOlderTradesAcrossRestart(string firstId, string lastId, string lateId)
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            var first = CreateTrade(firstId, timestamp);
+            var last = CreateTrade(lastId, timestamp.AddSeconds(2));
+            await lifecycle.TrackAppendedTrades([last, first], CancellationToken.None);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            await lifecycle.TrackAppendedTrades([first, CreateTrade(lateId, timestamp.AddSeconds(1)), last], CancellationToken.None);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var (restarted, _, _) = CreateLifecycle(localRoot);
+            await restarted.TrackAppendedTrades([last, first, CreateTrade(lateId, timestamp.AddSeconds(1))], CancellationToken.None);
+            await restarted.FlushOnShutdown(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Assert.Equal([firstId, lastId, lateId], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task FailedDispatchRetriesFrozenSliceBeforeAcceptingNewTradesForThatDay()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var dispatcher = new Mock<ITradeFinalizedFileDispatcher>();
+            dispatcher.SetupSequence(value => value.DispatchAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<DateOnly>(),
+                    It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Throws(new IOException("Dispatch unavailable"))
+                .Returns(ValueTask.CompletedTask);
+            var (lifecycle, _, _) = CreateLifecycle(localRoot, dispatcher.Object);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 23, 59, 59, TimeSpan.Zero);
+            await lifecycle.TrackAppendedTrades([CreateTrade("1", timestamp), CreateTrade("3", timestamp.AddSeconds(1))], CancellationToken.None);
+            await Assert.ThrowsAsync<IOException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            await lifecycle.TrackAppendedTrades([CreateTrade("2", timestamp)], CancellationToken.None);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            dispatcher.Verify(value => value.DispatchAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<DateOnly>(),
+                It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
     public async Task SameDayCheckpointAppendsOnlyToQcScratchJsonl()
     {
         var localRoot = CreateTempDirectory();
@@ -756,6 +871,252 @@ public sealed class TradeScratchCheckpointLifecycleTests
 
             Assert.Empty(finalizedDispatcher.Dispatches);
             Assert.Single(snapshotDispatcher.Dispatches);
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task LockedScratchDoesNotLosePendingTradeOnShutdownRetry()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await lifecycle.TrackAppendedTrades([CreateTrade("1", DateTimeOffset.UtcNow)], CancellationToken.None);
+            using (var lockedFile = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+                await Assert.ThrowsAsync<IOException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            }
+
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            Assert.Equal(["1"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task IngestShutdownPersistsAll1702AcceptedTrades()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, store, _) = CreateLifecycle(localRoot);
+            var options = new QuantaCandle.Infra.Options.CollectorOptions(
+                ["BTC-USDT"], ChannelCapacity: 2048, BatchSize: 100, FlushInterval: TimeSpan.FromHours(1), CheckpointInterval: TimeSpan.FromHours(1));
+            var stats = new TradePipelineStats();
+            var worker = new TradeIngestWorker(store, new CheckpointSignal(), lifecycle, new TradeCheckpointTriggerOptions(10000),
+                new InMemoryTradeDeduplicator(options), stats, Mock.Of<ILogMachina<TradeIngestWorker>>());
+            var channel = System.Threading.Channels.Channel.CreateUnbounded<TradeInfo>();
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            foreach (var index in Enumerable.Range(1, 1702))
+            {
+                Assert.True(channel.Writer.TryWrite(CreateTrade(index.ToString(), timestamp.AddMilliseconds(index))));
+            }
+
+            channel.Writer.Complete();
+            await worker.Run(channel.Reader, options, CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            var trades = await TradeJsonlFile.ReadTrades(path, CancellationToken.None);
+            Assert.Equal(1702, stats.GetSnapshot().TradesReceived);
+            Assert.Equal(1702, trades.Count);
+            Assert.Equal(1702, trades.Select(trade => trade.Key).Distinct().Count());
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task RetryAfterSuccessfulUploadAndFailedGapRecordingDoesNotUploadDayAgain()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var dispatcher = new Mock<ITradeFinalizedFileDispatcher>();
+            dispatcher.Setup(value => value.DispatchAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<DateOnly>(),
+                    It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Callback<ExchangeId, Instrument, DateOnly, string, CancellationToken>((exchange, instrument, date, path, token) => File.Delete(path))
+                .Returns(ValueTask.CompletedTask);
+            var store = new Mock<IIngestionStateStore>();
+            store.Setup(value => value.RecordGapAsync(It.IsAny<TradeGap>(), It.IsAny<CancellationToken>())).Throws(new IOException("Gap state unavailable"));
+            var lifecycle = new TradeScratchCheckpointLifecycle(new StubClock(DateTimeOffset.UtcNow), localRoot, dispatcher.Object,
+                new TradeSinkNull(), store.Object, null, null, null, Mock.Of<ILogMachina<TradeScratchCheckpointLifecycle>>());
+            await lifecycle.TrackAppendedTrades([
+                CreateTrade("1", new DateTimeOffset(2026, 3, 12, 23, 59, 59, TimeSpan.Zero)),
+                CreateTrade("3", new DateTimeOffset(2026, 3, 13, 0, 0, 0, TimeSpan.Zero))], CancellationToken.None);
+            await Assert.ThrowsAsync<IOException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            store.Setup(value => value.RecordGapAsync(It.IsAny<TradeGap>(), It.IsAny<CancellationToken>())).Returns(ValueTask.CompletedTask);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            dispatcher.Verify(value => value.DispatchAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<DateOnly>(),
+                It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Assert.Equal(["3"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(1702)]
+    public async Task ShutdownPersistsEveryTradeExactlyOnceAcrossRepeatedFlushAndRestart(int tradeCount)
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            var trades = Enumerable.Range(1, tradeCount).Select(index => CreateTrade(index.ToString(), timestamp.AddMilliseconds(index))).ToArray();
+            await lifecycle.TrackAppendedTrades(trades, CancellationToken.None);
+            await lifecycle.CheckpointActive(CancellationToken.None);
+            await Task.WhenAll(lifecycle.FlushOnShutdown(CancellationToken.None).AsTask(), lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+
+            var (restarted, _, _) = CreateLifecycle(localRoot);
+            await restarted.TrackAppendedTrades(trades, CancellationToken.None);
+            await restarted.FlushOnShutdown(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            var recorded = await TradeJsonlFile.ReadTrades(path, CancellationToken.None);
+            Assert.Equal(trades.Select(trade => trade.Key), recorded.Select(trade => trade.Key));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task ShutdownPersistsRetainedFirstTradeOfNewUtcDay()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var dispatcher = new RecordingTradeFinalizedFileDispatcher();
+            var (lifecycle, _, _) = CreateLifecycle(localRoot, dispatcher);
+            await lifecycle.TrackAppendedTrades([
+                CreateTrade("1", new DateTimeOffset(2026, 3, 12, 23, 59, 59, TimeSpan.Zero)),
+                CreateTrade("2", new DateTimeOffset(2026, 3, 13, 0, 0, 0, TimeSpan.Zero))], CancellationToken.None);
+            await lifecycle.CheckpointActive(CancellationToken.None);
+            Assert.Empty(dispatcher.Dispatches);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var instrument = Instrument.Parse("BTC-USDT");
+            var finalized = TradeLocalDailyFilePath.Build(localRoot, StubExchange, instrument, new DateOnly(2026, 3, 12));
+            var scratch = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, instrument);
+            Assert.Equal(["1"], ParseTradeIds(await File.ReadAllTextAsync(finalized, TestContext.Current.CancellationToken)));
+            Assert.Equal(["2"], ParseTradeIds(await File.ReadAllTextAsync(scratch, TestContext.Current.CancellationToken)));
+            Assert.Single(dispatcher.Dispatches);
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task RestartAfterCheckpointReplaysPersistedOverlapAndUnpersistedTailWithoutDuplicates()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            var trades = Enumerable.Range(1, 3).Select(index => CreateTrade(index.ToString(), timestamp.AddSeconds(index))).ToArray();
+            await lifecycle.TrackAppendedTrades(trades, CancellationToken.None);
+            await lifecycle.CheckpointActive(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Assert.Equal(["1", "2"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+            var (restarted, _, _) = CreateLifecycle(localRoot);
+            await restarted.TrackAppendedTrades(trades, CancellationToken.None);
+            await restarted.FlushOnShutdown(CancellationToken.None);
+            Assert.Equal(["1", "2", "3"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task FailedGapRecordingAfterAppendCanRetryShutdownWithoutDuplicates()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var stateStore = new Mock<IIngestionStateStore>();
+            stateStore.Setup(store => store.RecordGapAsync(It.IsAny<TradeGap>(), It.IsAny<CancellationToken>()))
+                .Throws(new IOException("Gap state unavailable"));
+            var lifecycle = new TradeScratchCheckpointLifecycle(
+                new StubClock(DateTimeOffset.UtcNow), localRoot, new TradeSinkNull(), new TradeSinkNull(), stateStore.Object,
+                null, null, null, Mock.Of<ILogMachina<TradeScratchCheckpointLifecycle>>());
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            await lifecycle.TrackAppendedTrades([CreateTrade("1", timestamp), CreateTrade("3", timestamp.AddSeconds(1))], CancellationToken.None);
+            await Assert.ThrowsAsync<IOException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            stateStore.Setup(store => store.RecordGapAsync(It.IsAny<TradeGap>(), It.IsAny<CancellationToken>())).Returns(ValueTask.CompletedTask);
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Assert.Equal(["1", "3"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task FailedRolloverDispatchCanRetryShutdownWithoutRecreatingFinalizedDay()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var dispatcher = new Mock<ITradeFinalizedFileDispatcher>();
+            dispatcher.SetupSequence(value => value.DispatchAsync(It.IsAny<ExchangeId>(), It.IsAny<Instrument>(), It.IsAny<DateOnly>(),
+                    It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Throws(new IOException("Dispatch unavailable"))
+                .Returns(ValueTask.CompletedTask);
+            var (lifecycle, _, _) = CreateLifecycle(localRoot, dispatcher.Object);
+            await lifecycle.TrackAppendedTrades([
+                CreateTrade("1", new DateTimeOffset(2026, 3, 12, 23, 59, 59, TimeSpan.Zero)),
+                CreateTrade("2", new DateTimeOffset(2026, 3, 13, 0, 0, 0, TimeSpan.Zero))], CancellationToken.None);
+            await Assert.ThrowsAsync<IOException>(() => lifecycle.FlushOnShutdown(CancellationToken.None).AsTask());
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var instrument = Instrument.Parse("BTC-USDT");
+            var finalized = TradeLocalDailyFilePath.Build(localRoot, StubExchange, instrument, new DateOnly(2026, 3, 12));
+            var scratch = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, instrument);
+            Assert.Equal(["1"], ParseTradeIds(await File.ReadAllTextAsync(finalized, TestContext.Current.CancellationToken)));
+            Assert.Equal(["2"], ParseTradeIds(await File.ReadAllTextAsync(scratch, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
+    [Fact]
+    public async Task CancelledShutdownKeepsPendingTradeForRetry()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var (lifecycle, _, _) = CreateLifecycle(localRoot);
+            await lifecycle.TrackAppendedTrades([CreateTrade("1", DateTimeOffset.UtcNow)], CancellationToken.None);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lifecycle.FlushOnShutdown(cancellation.Token).AsTask());
+            await lifecycle.FlushOnShutdown(CancellationToken.None);
+            var path = TradeLocalDailyFilePath.BuildScratch(localRoot, StubExchange, Instrument.Parse("BTC-USDT"));
+            Assert.Equal(["1"], ParseTradeIds(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken)));
         }
         finally
         {

@@ -9,7 +9,7 @@ using QuantaCandle.Infra.Storage;
 namespace QuantaCandle.Infra.Pipeline;
 
 /// <summary>
-/// Persists recorder-owned scratch checkpoints while retaining the latest trade only in memory.
+/// Persists recorder-owned scratch checkpoints, retaining the latest trade until shutdown.
 /// </summary>
 public sealed class TradeScratchCheckpointLifecycle(
     IClock clock,
@@ -22,9 +22,13 @@ public sealed class TradeScratchCheckpointLifecycle(
     ITradeDayBoundaryResolver? tradeDayBoundaryResolver,
     ILogMachina<TradeScratchCheckpointLifecycle> log) : ITradeCheckpointLifecycle
 {
+    private readonly SemaphoreSlim _checkpointGate = new(1, 1);
+    private readonly HashSet<(ExchangeId Exchange, Instrument Symbol, DateOnly UtcDate)> _dispatchedDays = [];
     private readonly Lock _gate = new();
     private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol), List<TradeInfo>> _pendingTradesByInstrument = [];
     private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol), InstrumentScratchState> _scratchStatesByInstrument = [];
+    private readonly TradeScratchReplayFilter _replayFilter = new();
+    private Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice>? _checkpointSlices;
     private IReadOnlyList<ActiveScratchSnapshotContext> _lastCheckpointSnapshotContexts = [];
 
     /// <summary>
@@ -58,14 +62,54 @@ public sealed class TradeScratchCheckpointLifecycle(
     /// <summary>
     /// Persists every currently checkpointable trade to the scratch file and retains only the latest trade in memory.
     /// </summary>
-    public async ValueTask<bool> CheckpointActive(CancellationToken cancellationToken)
+    public ValueTask<bool> CheckpointActive(CancellationToken cancellationToken) => PersistCheckpoint(true, cancellationToken);
+
+    /// <summary>
+    /// Serializes persistence so concurrent instrument workers cannot append the same pending slices.
+    /// </summary>
+    private async ValueTask<bool> PersistCheckpoint(bool retainLatestTrade, CancellationToken cancellationToken)
+    {
+        await _checkpointGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var retrying = _checkpointSlices is not null;
+            await PersistCheckpointSlices(retainLatestTrade, cancellationToken).ConfigureAwait(false);
+            if (retrying)
+            {
+                await PersistCheckpointSlices(retainLatestTrade, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            log.Warn("Trade checkpoint did not complete; pending trades remain available for retry.");
+            log.Error(exception);
+            log.Debug($"Trade checkpoint failure: retainLatestTrade={retainLatestTrade}, localRoot={localRootDirectory}.");
+            lock (_gate)
+            {
+                _scratchStatesByInstrument.Clear();
+            }
+
+            throw;
+        }
+        finally
+        {
+            _checkpointGate.Release();
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Persists a snapshot of pending trades and acknowledges it only after all persistence steps succeed.
+    /// </summary>
+    private async Task PersistCheckpointSlices(bool retainLatestTrade, CancellationToken cancellationToken)
     {
         Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice> checkpointSlices;
         var checkpointSnapshotContexts = new List<ActiveScratchSnapshotContext>();
 
         lock (_gate)
         {
-            checkpointSlices = BuildCheckpointSlices();
+            checkpointSlices = _checkpointSlices ??= BuildCheckpointSlices(retainLatestTrade);
         }
 
         foreach (var pair in checkpointSlices)
@@ -78,8 +122,19 @@ public sealed class TradeScratchCheckpointLifecycle(
             }
 
             var scratchPath = TradeLocalDailyFilePath.BuildScratch(localRootDirectory, pair.Key.Exchange, pair.Key.Symbol);
-            var persistenceState = await PersistScratchStateAsync(pair.Key.Exchange, pair.Key.Symbol, scratchPath, pair.Value.TradesToPersist, cancellationToken).ConfigureAwait(false);
-            await RecordCurrentBatchGapsAsync(pair.Key.Exchange, pair.Key.Symbol, pair.Value.TradesToPersist, cancellationToken).ConfigureAwait(false);
+            if (!pair.Value.HasBaseline)
+            {
+                var baseline = await GetScratchStateAsync(pair.Key.Exchange, pair.Key.Symbol, scratchPath, cancellationToken).ConfigureAwait(false);
+                pair.Value.PreviousTrade = baseline.LastRecordedTrade;
+                pair.Value.HasBaseline = true;
+            }
+            var persistenceState = pair.Value.PersistenceState
+                ?? await PersistScratchStateAsync(pair.Key.Exchange, pair.Key.Symbol, scratchPath, pair.Value.TradesToPersist, cancellationToken).ConfigureAwait(false);
+            pair.Value.PersistenceState = persistenceState;
+            var gapTrades = pair.Value.PreviousTrade is null
+                ? pair.Value.TradesToPersist
+                : new[] { pair.Value.PreviousTrade.Value }.Concat(pair.Value.TradesToPersist).ToArray();
+            await RecordCurrentBatchGapsAsync(pair.Key.Exchange, pair.Key.Symbol, gapTrades, cancellationToken).ConfigureAwait(false);
 
             lock (_gate)
             {
@@ -95,10 +150,10 @@ public sealed class TradeScratchCheckpointLifecycle(
         lock (_gate)
         {
             ApplyCheckpointSlices(checkpointSlices);
+            _checkpointSlices = null;
+            _dispatchedDays.Clear();
             _lastCheckpointSnapshotContexts = checkpointSnapshotContexts;
         }
-
-        return true;
     }
 
     /// <summary>
@@ -146,19 +201,17 @@ public sealed class TradeScratchCheckpointLifecycle(
     /// </summary>
     public async ValueTask FlushOnShutdown(CancellationToken cancellationToken)
     {
-        await CheckpointActive(cancellationToken).ConfigureAwait(false);
+        await PersistCheckpoint(false, cancellationToken).ConfigureAwait(false);
     }
 
-    private Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice> BuildCheckpointSlices()
+    private Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice> BuildCheckpointSlices(bool retainLatestTrade)
     {
         var result = new Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice>();
 
         foreach (var pair in _pendingTradesByInstrument)
         {
             var pendingTrades = pair.Value;
-            var originalTradesToPersist = pendingTrades.Count > 1
-                ? pendingTrades.Take(pendingTrades.Count - 1).ToArray()
-                : [];
+            var originalTradesToPersist = pendingTrades.Take(Math.Max(0, pendingTrades.Count - (retainLatestTrade ? 1 : 0))).ToArray();
             var tradesToPersist = NormalizeCheckpointTrades(originalTradesToPersist);
             result[pair.Key] = new TradeCheckpointSlice(originalTradesToPersist.Length, tradesToPersist);
         }
@@ -192,8 +245,9 @@ public sealed class TradeScratchCheckpointLifecycle(
         var result = InstrumentScratchState.Empty;
         var checkpointState = await GetScratchStateAsync(exchange, instrument, scratchPath, cancellationToken).ConfigureAwait(false);
         var currentScratchUtcDate = checkpointState.ActiveScratchUtcDate ?? DateOnly.FromDateTime(tradesToPersist[0].Timestamp.UtcDateTime);
-        var remainingTrades = tradesToPersist.ToList();
+        var remainingTrades = await ExcludeFinalizedReplay(exchange, instrument, tradesToPersist, cancellationToken).ConfigureAwait(false);
         TradeInfo? lastRecordedTrade = checkpointState.LastRecordedTrade;
+        result = checkpointState;
 
         while (remainingTrades.Count > 0)
         {
@@ -294,8 +348,54 @@ public sealed class TradeScratchCheckpointLifecycle(
         IReadOnlyList<TradeInfo> trades,
         CancellationToken cancellationToken)
     {
-        log.Info($"Trade scratch checkpoint append: instrument={instrument}, path={scratchPath}, tradeCount={trades.Count}.");
-        await TradeJsonlFile.AppendTrades(scratchPath, trades, cancellationToken).ConfigureAwait(false);
+        var missingTrades = await _replayFilter.FindMissing(scratchPath, trades, cancellationToken).ConfigureAwait(false);
+        log.Info($"Trade scratch checkpoint append: instrument={instrument}, path={scratchPath}, tradeCount={missingTrades.Length}.");
+        await TradeJsonlFile.AppendTrades(scratchPath, missingTrades, cancellationToken).ConfigureAwait(false);
+        _replayFilter.RecordAppend(scratchPath, missingTrades);
+        if (missingTrades.Length == 0 && File.Exists(scratchPath))
+        {
+            using var stream = new FileStream(scratchPath, FileMode.Open, FileAccess.Write, FileShare.None);
+            stream.Flush(flushToDisk: true);
+        }
+    }
+
+    /// <summary>
+    /// Recognizes replay after a rollover move succeeded but a later checkpoint step failed.
+    /// </summary>
+    private async Task<List<TradeInfo>> ExcludeFinalizedReplay(
+        ExchangeId exchange,
+        Instrument instrument,
+        IReadOnlyList<TradeInfo> trades,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<TradeInfo>();
+        foreach (var day in trades.GroupBy(trade => DateOnly.FromDateTime(trade.Timestamp.UtcDateTime)))
+        {
+            if (_dispatchedDays.Contains((exchange, instrument, day.Key)))
+            {
+                continue;
+            }
+
+            var finalizedPath = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, day.Key);
+            var partialPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, day.Key);
+            var recordedPath = File.Exists(finalizedPath) ? finalizedPath : partialPath;
+            if (File.Exists(recordedPath))
+            {
+                var missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken).ConfigureAwait(false);
+                if (missingTrades.Length > 0)
+                {
+                    throw new InvalidOperationException($"The finalized day file already exists for UTC day {day.Key:yyyy-MM-dd}: {recordedPath}.");
+                }
+
+                await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                result.AddRange(day);
+            }
+        }
+
+        return result;
     }
 
     private async Task<string> FinalizeScratchAsync(
@@ -323,6 +423,7 @@ public sealed class TradeScratchCheckpointLifecycle(
 
         log.Info($"Trade scratch checkpoint finalize: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}, from={scratchPath}, to={finalizedPath}.");
         File.Move(scratchPath, finalizedPath);
+        _replayFilter.Forget(scratchPath);
 
         var result = await TryHealRolloverFinalizedDayAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
         return result;
@@ -336,6 +437,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         CancellationToken cancellationToken)
     {
         await tradeFinalizedFileDispatcher.DispatchAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
+        _dispatchedDays.Add((exchange, instrument, utcDate));
     }
 
     private async Task RecordCurrentBatchGapsAsync(
@@ -662,6 +764,21 @@ public sealed class TradeScratchCheckpointLifecycle(
         int persistedTradeCount,
         IReadOnlyList<TradeInfo> tradesToPersist)
     {
+        /// <summary>
+        /// Gets or sets whether the pre-persistence baseline has been captured, including an empty baseline.
+        /// </summary>
+        public bool HasBaseline { get; set; }
+
+        /// <summary>
+        /// Gets or sets the completed persistence stage retained until gap recording succeeds.
+        /// </summary>
+        public InstrumentScratchState? PersistenceState { get; set; }
+
+        /// <summary>
+        /// Gets or sets the preceding committed trade used to detect gaps across checkpoint boundaries.
+        /// </summary>
+        public TradeInfo? PreviousTrade { get; set; }
+
         /// <summary>
         /// Gets the number of trades that were persisted from the front of the pending in-memory sequence.
         /// </summary>

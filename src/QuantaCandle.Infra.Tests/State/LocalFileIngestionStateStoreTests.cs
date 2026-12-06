@@ -5,8 +5,39 @@ using QuantaCandle.Core.Trading;
 
 namespace QuantaCandle.Infra.Tests.State;
 
+/// <summary>
+/// Verifies file-based recovery boundaries and the lifetime of runtime ingestion watermarks.
+/// </summary>
 public sealed class LocalFileIngestionStateStoreTests
 {
+    [Fact]
+    public async Task UncheckpointedRuntimeWatermarkDoesNotSurviveRestartOrAdvanceRecoveryBoundary()
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var instrument = Instrument.Parse("BTC-USDT");
+            var exchange = new ExchangeId("Stub");
+            var timestamp = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+            var path = Path.Combine(localRoot, instrument.ToString(), "qc-scratch.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, TradeJsonlFile.BuildPayload([CreateTrade("1", timestamp)]), TestContext.Current.CancellationToken);
+            var clock = CreateClockMoq(() => timestamp.AddHours(1)).Object;
+            var store = new LocalFileIngestionStateStore(localRoot, clock);
+            await store.SetWatermarkAsync(exchange, instrument, new TradeWatermark("1702", timestamp.AddMinutes(1)), CancellationToken.None);
+            Assert.Equal("1702", (await store.GetWatermarkAsync(exchange, instrument, CancellationToken.None))?.TradeId);
+
+            var restarted = new LocalFileIngestionStateStore(localRoot, clock);
+            Assert.Null(await restarted.GetWatermarkAsync(exchange, instrument, CancellationToken.None));
+            var boundary = await restarted.GetResumeBoundaryAsync(exchange, instrument, CancellationToken.None);
+            Assert.Equal(timestamp, boundary?.TimestampUtc);
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
     [Fact]
     public async Task StartupRecoveryReturnsExplicitBoundaryFromLatestLocalDailyFile()
     {
