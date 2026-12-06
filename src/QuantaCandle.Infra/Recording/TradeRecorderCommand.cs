@@ -71,7 +71,7 @@ public static class TradeRecorderCommand
             retryOptions,
             CreateTradeSourceRegistration(exchange, binanceWsBase, tradesPerSecond),
             CreateTradeSinkRegistration(sink, outputDir, s3Bucket, s3Prefix),
-            options.ContainsKey("diagnostics"),
+            options.TryGetValue("diagnostics", out var diagnostics) && bool.Parse(diagnostics),
             outputDir);
 
         return runOptions;
@@ -89,7 +89,7 @@ public static class TradeRecorderCommand
         writer.WriteLine("Usage:");
         writer.WriteLine("  BTCUSDT --exchange Binance|-x Binance [--duration 10m] [--capacity 10000] [--batchSize 500] [--flushInterval 1s] [--checkpointInterval 1h] [--cacheSize 1024] [--sink file|s3|null|-to file|s3|null] [--outDir trade-data]");
         writer.WriteLine("    Omit --duration to keep recording until the host or process is stopped.");
-        writer.WriteLine("    Optional --diagnostics writes event-driven JSONL to <outDir>\\diagnostics\\yyyy-MM-dd.jsonl (UTC); disabled by default.");
+        writer.WriteLine("    Optional --diagnostics [true|false] writes event-driven JSONL to <outDir>\\diagnostics\\yyyy-MM-dd.jsonl (UTC); enabled without a value, disabled by default.");
         writer.WriteLine("    Stub/testing source option: [--rate 10]. It controls Stub source trades per second only; it does not throttle Binance websocket ingestion.");
         writer.WriteLine("    Default sink: file. Use --sink null to disable durable trade output intentionally.");
         writer.WriteLine("    S3 sink options: --s3Bucket my-bucket [--s3Prefix trades/raw] (env: QUANTA_CANDLE_S3_BUCKET, QUANTA_CANDLE_S3_PREFIX)");
@@ -164,11 +164,11 @@ public static class TradeRecorderCommand
     private static Dictionary<string, string> ParseOptions(IEnumerable<string> args)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        using var enumerator = args.GetEnumerator();
+        var tokens = args.ToArray();
 
-        while (enumerator.MoveNext())
+        for (var index = 0; index < tokens.Length; index++)
         {
-            var token = enumerator.Current;
+            var token = tokens[index];
             if (!IsNamedOptionToken(token))
             {
                 throw new ArgumentException($"Unexpected argument '{token}'. The instrument must be the first positional argument and all remaining values must use named options.");
@@ -177,16 +177,25 @@ public static class TradeRecorderCommand
             var optionName = NormalizeOptionName(token);
             if (optionName.Equals("diagnostics", StringComparison.OrdinalIgnoreCase))
             {
-                result[optionName] = "true";
+                var enabled = true;
+                if (index + 1 < tokens.Length && !IsNamedOptionToken(tokens[index + 1]))
+                {
+                    if (!bool.TryParse(tokens[++index], out enabled))
+                    {
+                        throw new ArgumentException($"Option '{token}' expects true or false when a value is supplied.");
+                    }
+                }
+
+                result[optionName] = enabled ? "true" : "false";
                 continue;
             }
 
-            if (!enumerator.MoveNext() || IsNamedOptionToken(enumerator.Current))
+            if (++index >= tokens.Length || IsNamedOptionToken(tokens[index]))
             {
                 throw new ArgumentException($"Option '{token}' requires a value.");
             }
 
-            result[optionName] = enumerator.Current;
+            result[optionName] = tokens[index];
         }
 
         return result;

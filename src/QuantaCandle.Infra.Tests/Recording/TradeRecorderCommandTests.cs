@@ -8,10 +8,43 @@ namespace QuantaCandle.Infra.Tests.Recording;
 public sealed class TradeRecorderCommandTests
 {
     [Fact]
+    public void DiagnosticsTrueEnablesDiagnosticsForDeployedCommandSyntax()
+    {
+        var options = TradeRecorderCommand.Parse(["BTCUSDT", "-x", "Binance", "--outDir", "trade-data",
+            "--checkpointInterval", "5m", "--cacheSize", "50000", "--diagnostics", "true"]);
+        Assert.True(options.Diagnostics);
+        Assert.Equal("trade-data", options.OutputDirectory);
+        Assert.Equal(TimeSpan.FromMinutes(5), options.CollectorOptions.CheckpointInterval);
+        Assert.Equal(50000, options.CacheSize);
+    }
+
+    [Fact]
     public void DiagnosticsIsDisabledByDefault()
     {
         var options = TradeRecorderCommand.Parse(["BTCUSDT", "--exchange", "Stub"]);
         Assert.False(options.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("TRUE", true)]
+    [InlineData("false", false)]
+    [InlineData("FALSE", false)]
+    public void DiagnosticsBooleanValueIsParsedWithoutConsumingNextOption(string value, bool expected)
+    {
+        var options = TradeRecorderCommand.Parse(["BTCUSDT", "--diagnostics", value, "-x", "Stub", "--outDir", "recordings"]);
+        Assert.Equal(expected, options.Diagnostics);
+        Assert.Equal("recordings", options.OutputDirectory);
+        Assert.NotNull(options.SourceRegistration.StubOptions);
+    }
+
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("1")]
+    public void RejectsInvalidDiagnosticsBooleanValue(string value)
+    {
+        var error = Assert.Throws<ArgumentException>(() => TradeRecorderCommand.Parse(["BTCUSDT", "-x", "Stub", "--diagnostics", value]));
+        Assert.Contains("true or false", error.Message);
     }
 
     [Theory]

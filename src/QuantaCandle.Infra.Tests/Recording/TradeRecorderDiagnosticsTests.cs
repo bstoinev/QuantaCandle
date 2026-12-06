@@ -26,11 +26,12 @@ public sealed class TradeRecorderDiagnosticsTests
         return result;
     }
 
-    private static TradeRecorderDiagnostics CreateDiagnostics(string root, bool enabled, TradePipelineStats stats, Func<DateTimeOffset> utcNow)
+    private static TradeRecorderDiagnostics CreateDiagnostics(string root, bool enabled, TradePipelineStats stats, Func<DateTimeOffset> utcNow,
+        ILogMachina<TradeRecorderDiagnostics>? log = null)
     {
         var clock = new Mock<IClock>();
         clock.SetupGet(value => value.UtcNow).Returns(utcNow);
-        var result = new TradeRecorderDiagnostics(enabled, root, clock.Object, stats, Mock.Of<ILogMachina<TradeRecorderDiagnostics>>());
+        var result = new TradeRecorderDiagnostics(enabled, root, clock.Object, stats, log ?? Mock.Of<ILogMachina<TradeRecorderDiagnostics>>());
         return result;
     }
 
@@ -273,13 +274,17 @@ public sealed class TradeRecorderDiagnosticsTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(root, "diagnostics"), "blocked", TestContext.Current.CancellationToken);
-            var diagnostics = CreateDiagnostics(root, true, new TradePipelineStats(), () => DateTimeOffset.UtcNow);
+            var log = new Mock<ILogMachina<TradeRecorderDiagnostics>>();
+            var diagnostics = CreateDiagnostics(root, true, new TradePipelineStats(), () => DateTimeOffset.UtcNow, log.Object);
             diagnostics.Write("STARTUP");
             var lifecycle = CreateLifecycle(root, diagnostics);
             await lifecycle.TrackAppendedTrades([CreateTrade("1", DateTimeOffset.UtcNow)], TestContext.Current.CancellationToken);
             await lifecycle.FlushOnShutdown(TestContext.Current.CancellationToken);
             var path = TradeLocalDailyFilePath.BuildScratch(root, new ExchangeId("Stub"), Instrument.Parse("BTC-USDT"));
             Assert.Single(await TradeJsonlFile.ReadTrades(path, TestContext.Current.CancellationToken));
+            log.Verify(value => value.Warn(It.Is<string>(message => message.Contains("diagnostics could not be written"))), Times.AtLeastOnce);
+            log.Verify(value => value.Error(It.IsAny<Exception>()), Times.AtLeastOnce);
+            log.Verify(value => value.Debug(It.Is<string>(message => message.Contains("outputDirectory=" + root))), Times.AtLeastOnce);
         }
         finally
         {

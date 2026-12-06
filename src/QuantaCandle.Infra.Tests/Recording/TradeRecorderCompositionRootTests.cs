@@ -1,3 +1,7 @@
+using System.Text.Json;
+
+using Moq;
+
 using SimpleInjector;
 
 using QuantaCandle.Core;
@@ -13,6 +17,67 @@ namespace QuantaCandle.Infra.Tests.Recording;
 /// </summary>
 public sealed class TradeRecorderCompositionRootTests
 {
+    [Theory]
+    [InlineData(true, "--diagnostics")]
+    [InlineData(true, "--diagnostics", "true")]
+    [InlineData(false, "--diagnostics", "false")]
+    [InlineData(false)]
+    public async Task ConfiguredDiagnosticsWritesStartupBeforeCollectionBegins(bool enabled, params string[] diagnosticsArguments)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Diagnostics.Composition.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var container = new Container();
+            container.Options.AllowOverridingRegistrations = true;
+            var arguments = new[] { "BTCUSDT", "-x", "Stub", "--outDir", root, "--rate", "0", "--checkpointInterval", "5m" }
+                .Concat(diagnosticsArguments).ToArray();
+            var options = TradeRecorderCommand.Parse(arguments);
+            TradeRecorderCompositionRoot.Configure(container, options);
+            var clock = new Mock<IClock>();
+            clock.SetupGet(value => value.UtcNow).Returns(new DateTimeOffset(2026, 3, 12, 23, 30, 0, TimeSpan.FromHours(-2)));
+            container.RegisterInstance(clock.Object);
+            var enteredStartup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseStartup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startup = new Mock<ITradeRecorderStartupTask>();
+            startup.Setup(value => value.Run(It.IsAny<ExchangeId>(), It.IsAny<IReadOnlyList<Instrument>>(), It.IsAny<CancellationToken>()))
+                .Callback(() => enteredStartup.TrySetResult()).Returns(() => new ValueTask(releaseStartup.Task));
+            container.RegisterInstance(startup.Object);
+            container.RegisterSingleton<TradeCollectorHostedService>();
+            container.Verify();
+            var diagnostics = container.GetInstance<ITradeRecorderDiagnostics>();
+            Assert.Same(container.GetInstance<TradeRecorderDiagnostics>(), diagnostics);
+            Assert.Equal(enabled, diagnostics.Enabled);
+            var service = container.GetInstance<TradeCollectorHostedService>();
+            await service.StartAsync(TestContext.Current.CancellationToken);
+            try
+            {
+                await enteredStartup.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+                var directory = Path.Combine(root, "diagnostics");
+                if (enabled)
+                {
+                    var path = Path.Combine(directory, "2026-03-13.jsonl");
+                    var lines = await File.ReadAllLinesAsync(path, TestContext.Current.CancellationToken);
+                    var record = JsonSerializer.Deserialize<JsonElement>(Assert.Single(lines));
+                    Assert.Equal("STARTUP", record.GetProperty("eventName").GetString());
+                }
+                else
+                {
+                    Assert.False(Directory.Exists(directory));
+                }
+            }
+            finally
+            {
+                releaseStartup.TrySetResult();
+                await service.StopAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
     [Fact]
     public void ConfigureUsesFileSinkWhenSinkOptionIsOmitted()
     {
