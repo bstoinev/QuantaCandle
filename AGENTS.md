@@ -287,27 +287,63 @@ After making changes:
 
 ## 10. Task completion and reporting
 
-When finishing a task, end the response with exactly these sections:
+When finishing a task, provide a single, self-contained final
+response suitable for an external engineering and architecture
+reviewer without access to the current session.
 
-### Short summary of what changed
+Do not rely on information presented exclusively in intermediate
+messages, tool outputs, or progress updates.
 
-Keep the summary brief, factual, and practical.
+Use the following sections:
 
-Include, where applicable:
+### Task outcome
 
-- The important changes and their purpose.
-- Build and test results.
-- Significant unresolved issues or limitations.
+- State whether the task is completed, partially completed, or blocked.
+- Describe significant changes and their purpose.
+- Report relevant findings and their implications.
+- Identify important implementation and architectural decisions.
+- Highlight deviations from the requested or approved approach.
+- Include relevant code references where useful.
 
-Do not repeat a lengthy implementation narrative.
+### Verification
+
+- Report actual build and test results.
+- Include test counts and failures, where available.
+- Identify skipped or unexecuted verification steps.
+- Report significant code review findings and their resolution status.
+- Distinguish verified facts from assumptions.
+
+Never claim successful verification unless it was performed.
+
+### Open issues and next steps
+
+- Identify known defects, risks, and limitations.
+- Highlight unresolved questions and decisions requiring approval.
+- Recommend the next action, where applicable.
 
 ### Touched files
 
 - List every created, modified, or deleted file.
+- Briefly describe the purpose of significant changes.
 - Use paths relative to the repository root.
 - Never use absolute local filesystem paths.
 - Preserve actual repository-relative path names.
 - Do not omit files.
 - If no files were changed, explicitly state that.
 
-Do not commit, push, or merge unless explicitly requested by the developer.
+### Repository state
+
+- Report the current branch and HEAD commit.
+- Identify relevant staged, unstaged, and untracked changes.
+- Distinguish task-related changes from pre-existing changes,
+  where possible.
+
+Keep the report concise but complete enough to support independent
+engineering evaluation and continuation of the task.
+
+Scale the level of detail to the complexity of the task.
+Avoid redundant information, raw logs, and lengthy implementation
+narratives.
+
+Do not commit, push, or merge unless explicitly requested by the
+developer.
