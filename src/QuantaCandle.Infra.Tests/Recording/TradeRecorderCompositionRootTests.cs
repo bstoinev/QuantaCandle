@@ -1,5 +1,7 @@
 using System.Text.Json;
 
+using LogMachina;
+
 using Moq;
 
 using SimpleInjector;
@@ -22,7 +24,7 @@ public sealed class TradeRecorderCompositionRootTests
     [InlineData(true, "--diagnostics", "true")]
     [InlineData(false, "--diagnostics", "false")]
     [InlineData(false)]
-    public async Task ConfiguredDiagnosticsWritesStartupBeforeCollectionBegins(bool enabled, params string[] diagnosticsArguments)
+    public async Task ConfiguredDiagnosticsEmitsStartupBeforeCollectionBegins(bool enabled, params string[] diagnosticsArguments)
     {
         var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Diagnostics.Composition.Tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -34,6 +36,9 @@ public sealed class TradeRecorderCompositionRootTests
                 .Concat(diagnosticsArguments).ToArray();
             var options = TradeRecorderCommand.Parse(arguments);
             TradeRecorderCompositionRoot.Configure(container, options);
+            var events = new Mock<ILogMachina<TradeRecorderDiagnosticEvent>>();
+            container.Options.RegisterResolveInterceptor((_, _) => events.Object,
+                context => context.Producer.ServiceType == typeof(ILogMachina<TradeRecorderDiagnosticEvent>));
             var clock = new Mock<IClock>();
             clock.SetupGet(value => value.UtcNow).Returns(new DateTimeOffset(2026, 3, 12, 23, 30, 0, TimeSpan.FromHours(-2)));
             container.RegisterInstance(clock.Object);
@@ -53,17 +58,17 @@ public sealed class TradeRecorderCompositionRootTests
             try
             {
                 await enteredStartup.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
-                var directory = Path.Combine(root, "diagnostics");
                 if (enabled)
                 {
-                    var path = Path.Combine(directory, "2026-03-13.jsonl");
-                    var lines = await File.ReadAllLinesAsync(path, TestContext.Current.CancellationToken);
-                    var record = JsonSerializer.Deserialize<JsonElement>(Assert.Single(lines));
+                    var invocation = Assert.Single(events.Invocations);
+                    Assert.Equal(nameof(ILogMachina.Debug), invocation.Method.Name);
+                    var record = JsonSerializer.Deserialize<JsonElement>(Assert.IsType<string>(Assert.Single(invocation.Arguments)));
+                    Assert.Equal(new DateTimeOffset(2026, 3, 13, 1, 30, 0, TimeSpan.Zero), record.GetProperty("timestampUtc").GetDateTimeOffset());
                     Assert.Equal("STARTUP", record.GetProperty("eventName").GetString());
                 }
                 else
                 {
-                    Assert.False(Directory.Exists(directory));
+                    events.VerifyNoOtherCalls();
                 }
             }
             finally

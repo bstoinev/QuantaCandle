@@ -23,6 +23,14 @@ public sealed class TradeRecorderProcessTests
         var frameworkDirectory = new DirectoryInfo(AppContext.BaseDirectory);
         var recorderPath = Path.Combine(frameworkDirectory.Parent!.Parent!.Parent!.FullName, "QuantaCandle.TradeRecorder",
             frameworkDirectory.Parent.Name, frameworkDirectory.Name, "tr.dll");
+        // Each process gets its own basedir and sibling logs, so NLog startup archival cannot race other tests.
+        var appDirectory = Path.Combine(root, "app");
+        Directory.CreateDirectory(appDirectory);
+        foreach (var file in Directory.GetFiles(Path.GetDirectoryName(recorderPath)!))
+        {
+            File.Copy(file, Path.Combine(appDirectory, Path.GetFileName(file)));
+        }
+        recorderPath = Path.Combine(appDirectory, "tr.dll");
         var startInfo = new ProcessStartInfo("dotnet")
         {
             RedirectStandardError = true,
@@ -119,9 +127,9 @@ public sealed class TradeRecorderProcessTests
             Assert.True(exitCode != 0, output);
             Assert.DoesNotContain("execution completed successfully", output, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(original, await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
-            var events = Directory.GetFiles(Path.Combine(root, "diagnostics"), "*.jsonl")
-                .SelectMany(File.ReadLines).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
-            Assert.Contains(events, record => record.GetProperty("eventName").GetString() == "SHUTDOWN_FAILED");
+            var events = File.ReadLines(Path.Combine(root, "logs", "tr-diag.log"))
+                .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+            Assert.Single(events, record => record.GetProperty("eventName").GetString() == "SHUTDOWN_FAILED");
             Assert.Contains(events, record => record.GetProperty("eventName").GetString() == "FATAL_ERROR");
             Assert.DoesNotContain(events, record => record.GetProperty("eventName").GetString() == "SHUTDOWN_COMPLETED");
         }

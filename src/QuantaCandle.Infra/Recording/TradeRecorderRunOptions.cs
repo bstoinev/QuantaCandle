@@ -12,5 +12,4 @@ public sealed record TradeRecorderRunOptions(
     RetryOptions RetryOptions,
     TradeRecorderSourceRegistration SourceRegistration,
     TradeRecorderSinkRegistration SinkRegistration,
-    bool Diagnostics = false,
-    string OutputDirectory = "trade-data");
+    bool Diagnostics = false);

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Text.Json;
 
 using LogMachina;
@@ -15,10 +14,10 @@ namespace QuantaCandle.Infra.Recording;
 /// </summary>
 public sealed class TradeRecorderDiagnostics(
     bool enabled,
-    string outputDirectory,
     IClock clock,
     TradePipelineStats stats,
-    ILogMachina<TradeRecorderDiagnostics> log) : ITradeRecorderDiagnostics
+    ILogMachina<TradeRecorderDiagnostics> log,
+    ILogMachina<TradeRecorderDiagnosticEvent> events) : ITradeRecorderDiagnostics
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     /// <summary>
@@ -143,7 +142,7 @@ public sealed class TradeRecorderDiagnostics(
     }
 
     /// <summary>
-    /// Appends one independently readable record and closes the shared-read stream after every event.
+    /// Emits one serialized record through the diagnostic logger, isolating logging failures from recording.
     /// </summary>
     public void Write(string eventName, object? details = null, Exception? error = null)
     {
@@ -178,12 +177,7 @@ public sealed class TradeRecorderDiagnostics(
                             details,
                             error = error is null ? null : new { type = error.GetType().FullName, error.Message, error.StackTrace },
                         };
-                        var directory = Path.Combine(outputDirectory, "diagnostics");
-                        Directory.CreateDirectory(directory);
-                        var path = Path.Combine(directory, now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl");
-                        using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                        using var writer = new StreamWriter(stream);
-                        writer.WriteLine(JsonSerializer.Serialize(record, JsonOptions));
+                        events.Debug(JsonSerializer.Serialize(record, JsonOptions));
                         _lastCollections = collections;
                         _shutdownReported |= isShutdown;
                     }
@@ -195,7 +189,7 @@ public sealed class TradeRecorderDiagnostics(
                 {
                     log.Warn("Recorder diagnostics could not be written; recording continues.");
                     log.Error(exception);
-                    log.Debug($"Recorder diagnostics event={eventName}, outputDirectory={outputDirectory}.");
+                    log.Debug($"Recorder diagnostics event={eventName}.");
                 }
                 catch (Exception)
                 {

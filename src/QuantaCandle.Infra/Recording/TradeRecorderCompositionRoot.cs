@@ -38,8 +38,9 @@ public static class TradeRecorderCompositionRoot
         container.RegisterSingleton<IConsoleKeyReader, SystemConsoleKeyReader>();
         container.RegisterSingleton<ConsoleCheckpointHotkeyListener>();
         container.RegisterSingleton<TradePipelineStats>();
-        container.RegisterSingleton(() => new TradeRecorderDiagnostics(options.Diagnostics, options.OutputDirectory,
-            container.GetInstance<IClock>(), container.GetInstance<TradePipelineStats>(), container.GetInstance<ILogMachina<TradeRecorderDiagnostics>>()));
+        container.RegisterSingleton(() => new TradeRecorderDiagnostics(options.Diagnostics,
+            container.GetInstance<IClock>(), container.GetInstance<TradePipelineStats>(), container.GetInstance<ILogMachina<TradeRecorderDiagnostics>>(),
+            container.GetInstance<ILogMachina<TradeRecorderDiagnosticEvent>>()));
         container.RegisterSingleton<ITradeRecorderDiagnostics>(() => container.GetInstance<TradeRecorderDiagnostics>());
         container.RegisterSingleton<ITradeDeduplicator, InMemoryTradeDeduplicator>();
         container.RegisterSingleton<ITradeGapScanner, LocalFileTradeGapScanner>();

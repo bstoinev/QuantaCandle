@@ -146,6 +146,12 @@ Apply these conventions consistently without introducing unrelated reordering du
 
 Use the existing `ILogMachina<>` infrastructure consistently.
 
+Since the project uses LogMachina, all application logging must go through the appropriate `ILogMachina` abstraction. Application code must not bypass LogMachina by implementing independent log writers, accessing NLog directly, or using alternative logging frameworks.
+
+Log destinations, file paths, layouts, filtering, routing, and archival policies are configuration concerns and must not be implemented in application code.
+
+This requirement does not apply to ordinary CLI output, help messages, business data persistence, or test infrastructure.
+
 Logging is an important part of the project's observability and maintainability.
 
 ### Log levels

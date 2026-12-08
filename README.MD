@@ -41,7 +41,7 @@ dotnet run -c Release --project src\QuantaCandle.TradeRecorder -- --help
 Current command shape:
 
 ```text
-BTCUSDT --exchange Binance|-x Binance [--duration 10m] [--capacity 10000] [--batchSize 500] [--flushInterval 1s] [--checkpointInterval 1h] [--cacheSize 1024] [--sink file|s3|null|-to file|s3|null] [--outDir trade-data]
+BTCUSDT --exchange Binance|-x Binance [--duration 10m] [--capacity 10000] [--batchSize 500] [--flushInterval 1s] [--checkpointInterval 1h] [--cacheSize 1024] [--sink file|s3|null|-to file|s3|null] [--outDir trade-data] [--diagnostics [true|false]]
 ```
 
 Operational notes:
@@ -55,9 +55,8 @@ Operational notes:
 - Use `--duration` only for bounded smoke tests.
 - `--checkpointInterval` controls scratch checkpoint cadence.
 - `--cacheSize` controls the in-memory deduplication cache size.
-- `--binanceWsBase` overrides the Binance websocket base URL.
-- Default Binance global websocket base is `wss://stream.binance.com:9443`.
-- Binance US websocket base is `wss://stream.binance.us:9443`.
+- `--diagnostics [true|false]` enables event-driven JSONL diagnostics; a bare flag enables them, and they are disabled by default.
+- `--binanceWsBase` overrides the Binance websocket base URL. The default is `wss://stream.binance.com:9443`
 - `--rate` is a Stub/testing source setting; it does not throttle Binance websocket ingestion.
 
 Examples:

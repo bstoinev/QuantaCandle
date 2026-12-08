@@ -13,7 +13,7 @@ public sealed class TradeRecorderCommandTests
         var options = TradeRecorderCommand.Parse(["BTCUSDT", "-x", "Binance", "--outDir", "trade-data",
             "--checkpointInterval", "5m", "--cacheSize", "50000", "--diagnostics", "true"]);
         Assert.True(options.Diagnostics);
-        Assert.Equal("trade-data", options.OutputDirectory);
+        Assert.Equal("trade-data", options.SinkRegistration.FileOptions!.OutputDirectory);
         Assert.Equal(TimeSpan.FromMinutes(5), options.CollectorOptions.CheckpointInterval);
         Assert.Equal(50000, options.CacheSize);
     }
@@ -34,7 +34,7 @@ public sealed class TradeRecorderCommandTests
     {
         var options = TradeRecorderCommand.Parse(["BTCUSDT", "--diagnostics", value, "-x", "Stub", "--outDir", "recordings"]);
         Assert.Equal(expected, options.Diagnostics);
-        Assert.Equal("recordings", options.OutputDirectory);
+        Assert.Equal("recordings", options.SinkRegistration.FileOptions!.OutputDirectory);
         Assert.NotNull(options.SourceRegistration.StubOptions);
     }
 
@@ -54,7 +54,7 @@ public sealed class TradeRecorderCommandTests
     {
         var options = TradeRecorderCommand.Parse(args);
         Assert.True(options.Diagnostics);
-        Assert.Equal("recordings", options.OutputDirectory);
+        Assert.Equal("recordings", options.SinkRegistration.FileOptions!.OutputDirectory);
     }
 
     [Fact]
@@ -273,6 +273,11 @@ public sealed class TradeRecorderCommandTests
         Assert.Contains("Omit --duration to keep recording until the host or process is stopped.", help, StringComparison.Ordinal);
         Assert.Contains("Stub/testing source option: [--rate 10]. It controls Stub source trades per second only; it does not throttle Binance websocket ingestion.", help, StringComparison.Ordinal);
         Assert.Contains("[--outDir trade-data]", help, StringComparison.Ordinal);
+        Assert.Contains("--diagnostics [true|false]", help, StringComparison.Ordinal);
+        Assert.Contains("through LogMachina", help, StringComparison.Ordinal);
+        Assert.Contains("configured in nlog.config", help, StringComparison.Ordinal);
+        Assert.Contains("enabled without a value, disabled by default", help, StringComparison.Ordinal);
+        Assert.DoesNotContain("<outDir>\\diagnostics", help, StringComparison.Ordinal);
         Assert.Contains("<working-dir>\\trade-data\\<exchange>\\<instrument>\\yyyy-MM-dd.jsonl", help, StringComparison.Ordinal);
     }
 }

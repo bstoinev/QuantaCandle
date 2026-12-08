@@ -23,6 +23,10 @@
     </ItemGroup>
 
     <ItemGroup>
+        <None Include="..\QuantaCandle.TradeRecorder\nlog.config" Link="TradeRecorder.nlog.config" CopyToOutputDirectory="Always" />
+    </ItemGroup>
+
+    <ItemGroup>
         <Using Include="Xunit" />
     </ItemGroup>
 

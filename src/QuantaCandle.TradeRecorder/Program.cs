@@ -145,7 +145,8 @@ static async Task<int> Run(string[] args)
 
         log.Warn("Trade Recorder execution failed; trade persistence may be incomplete.");
         log.Error(failure);
-        log.Debug($"Trade recorder failed: outputDirectory={runOptions.OutputDirectory}.");
+        var outputDirectory = runOptions.SinkRegistration.FileOptions?.OutputDirectory ?? runOptions.SinkRegistration.S3Options?.LocalRootDirectory;
+        log.Debug($"Trade recorder failed: outputDirectory={outputDirectory}.");
         Console.Error.WriteLine(failure);
         result = 1;
     }
