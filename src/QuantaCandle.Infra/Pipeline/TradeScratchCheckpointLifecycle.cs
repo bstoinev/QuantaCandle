@@ -33,6 +33,32 @@ public sealed class TradeScratchCheckpointLifecycle(
     private readonly Dictionary<(ExchangeId Exchange, Instrument Symbol, DateOnly UtcDate), RolloverDiagnosticContext> _rolloverDiagnostics = [];
     private Dictionary<(ExchangeId Exchange, Instrument Symbol), TradeCheckpointSlice>? _checkpointSlices;
     private IReadOnlyList<ActiveScratchSnapshotContext> _lastCheckpointSnapshotContexts = [];
+    private TradeFinalizedFileWorker? _finalizedFileWorker;
+
+    /// <summary>
+    /// Runs one supervised historical worker; pending files also recover work interrupted by a previous process.
+    /// </summary>
+    public Task RunFinalizedFiles(ExchangeId exchange, IReadOnlyList<Instrument> instruments, CancellationToken cancellationToken)
+    {
+        Task result = Task.CompletedTask;
+        if (tradeGapScanner is not null && tradeGapHealer is not null)
+        {
+            TradeFinalizedFileWorker worker;
+            lock (_gate)
+            {
+                if (_finalizedFileWorker is not null)
+                {
+                    throw new InvalidOperationException("The finalized-file worker has already been started.");
+                }
+
+                worker = _finalizedFileWorker = new TradeFinalizedFileWorker(localRootDirectory, ProcessFinalizedFile);
+            }
+
+            result = worker.Run(exchange, instruments, cancellationToken);
+        }
+
+        return result;
+    }
 
     /// <summary>
     /// Tracks trades that should participate in checkpoints.
@@ -161,6 +187,7 @@ public sealed class TradeScratchCheckpointLifecycle(
             _dispatchedDays.Clear();
             _rolloverDiagnostics.Clear();
             _lastCheckpointSnapshotContexts = checkpointSnapshotContexts;
+            _finalizedFileWorker?.Signal();
         }
     }
 
@@ -254,6 +281,12 @@ public sealed class TradeScratchCheckpointLifecycle(
         var checkpointState = await GetScratchStateAsync(exchange, instrument, scratchPath, cancellationToken).ConfigureAwait(false);
         var currentScratchUtcDate = checkpointState.ActiveScratchUtcDate ?? DateOnly.FromDateTime(tradesToPersist[0].Timestamp.UtcDateTime);
         var remainingTrades = await ExcludeFinalizedReplay(exchange, instrument, tradesToPersist, cancellationToken).ConfigureAwait(false);
+        if (remainingTrades.Count > 0 && DateOnly.FromDateTime(remainingTrades[0].Timestamp.UtcDateTime) < currentScratchUtcDate)
+        {
+            throw new InvalidOperationException($"Cannot checkpoint trades older than the active scratch UTC day {currentScratchUtcDate:yyyy-MM-dd} "
+                + $"for {exchange}:{instrument}: closed-day data is unavailable for replay validation. Preserve and recover these trades before retrying.");
+        }
+
         TradeInfo? lastRecordedTrade = checkpointState.LastRecordedTrade;
         result = checkpointState;
 
@@ -460,16 +493,30 @@ public sealed class TradeScratchCheckpointLifecycle(
 
             var finalizedPath = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, day.Key);
             var partialPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, day.Key);
-            var recordedPath = File.Exists(finalizedPath) ? finalizedPath : partialPath;
+            var pendingPath = TradeLocalDailyFilePath.BuildPending(localRootDirectory, exchange, instrument, day.Key);
+            var recordedPath = File.Exists(pendingPath) ? pendingPath : File.Exists(finalizedPath) ? finalizedPath : partialPath;
             if (File.Exists(recordedPath))
             {
-                var missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken).ConfigureAwait(false);
+                TradeInfo[] missingTrades;
+                try
+                {
+                    missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken, requireExistingFile: true).ConfigureAwait(false);
+                }
+                catch (FileNotFoundException) when (recordedPath == pendingPath)
+                {
+                    // The worker may promote the pending file between path selection and opening the replay reader.
+                    recordedPath = File.Exists(finalizedPath) ? finalizedPath : partialPath;
+                    missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken, requireExistingFile: true).ConfigureAwait(false);
+                }
                 if (missingTrades.Length > 0)
                 {
                     throw new InvalidOperationException($"The finalized day file already exists for UTC day {day.Key:yyyy-MM-dd}: {recordedPath}.");
                 }
 
-                await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath, cancellationToken).ConfigureAwait(false);
+                if (recordedPath != pendingPath && (tradeGapScanner is null || tradeGapHealer is null))
+                {
+                    await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath, cancellationToken).ConfigureAwait(false);
+                }
                 if (diagnostics?.Enabled == true)
                 {
                     RecordDiagnosticAppend(day.ToArray(), 0, 0);
@@ -522,9 +569,9 @@ public sealed class TradeScratchCheckpointLifecycle(
     }
 
     /// <summary>
-    /// Moves and heals the completed UTC day using the existing persistence flow.
+    /// Closes the UTC day without waiting for historical healing when a healer is configured.
     /// </summary>
-    private async Task<string> FinalizeScratchCore(
+    private Task<string> FinalizeScratchCore(
         ExchangeId exchange,
         Instrument instrument,
         DateOnly utcDate,
@@ -542,17 +589,73 @@ public sealed class TradeScratchCheckpointLifecycle(
             Directory.CreateDirectory(finalizedDirectory);
         }
 
-        if (File.Exists(finalizedPath) || File.Exists(partialFinalizedPath))
+        var pendingPath = TradeLocalDailyFilePath.BuildPending(localRootDirectory, exchange, instrument, utcDate);
+        if (File.Exists(finalizedPath) || File.Exists(partialFinalizedPath) || File.Exists(pendingPath))
         {
-            throw new InvalidOperationException($"The finalized day file already exists for UTC day {utcDate:yyyy-MM-dd}: {finalizedPath} or {partialFinalizedPath}.");
+            throw new InvalidOperationException($"A closed day file already exists for UTC day {utcDate:yyyy-MM-dd}: {finalizedPath}, {partialFinalizedPath}, or {pendingPath}.");
         }
 
-        log.Info($"Trade scratch checkpoint finalize: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}, from={scratchPath}, to={finalizedPath}.");
-        File.Move(scratchPath, finalizedPath);
+        var result = tradeGapScanner is not null && tradeGapHealer is not null ? pendingPath : finalizedPath;
+        log.Info($"Trade scratch checkpoint finalize: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}, from={scratchPath}, to={result}.");
+        File.Move(scratchPath, result);
         _replayFilter.Forget(scratchPath);
 
-        var result = await TryHealRolloverFinalizedDayAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
-        return result;
+        return Task.FromResult(result);
+    }
+
+    /// <summary>
+    /// Heals and publishes a closed day outside the checkpoint gate, retaining pending data on cancellation.
+    /// </summary>
+    private async Task ProcessFinalizedFile(ExchangeId exchange, Instrument instrument, DateOnly utcDate, string pendingPath, CancellationToken cancellationToken)
+    {
+        // Do not process a move whose checkpoint still owns an unacknowledged persistence slice.
+        await _checkpointGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var canProcess = _checkpointSlices is null;
+        _checkpointGate.Release();
+        if (!canProcess)
+        {
+            return;
+        }
+
+        var started = diagnostics?.Capture();
+        var dispatchStarted = false;
+        try
+        {
+            if (File.Exists(TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, utcDate))
+                || File.Exists(TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate)))
+            {
+                throw new InvalidOperationException($"Pending and completed files coexist for UTC day {utcDate:yyyy-MM-dd}: {pendingPath}.");
+            }
+
+            var path = await TryHealRolloverFinalizedDayAsync(exchange, instrument, utcDate, pendingPath, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (path == pendingPath)
+            {
+                path = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, utcDate);
+                File.Move(pendingPath, path);
+            }
+
+            var context = new RolloverDiagnosticContext(started?.Timestamp, TradeRecorderDiagnostics.FileSize(path),
+                path.EndsWith(".partial.jsonl", StringComparison.OrdinalIgnoreCase) ? "partial" : "complete");
+            dispatchStarted = true;
+            await DispatchFinalizedFileAsync(exchange, instrument, utcDate, path, cancellationToken, context, recordDispatch: false).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            log.Info($"Trade rollover processing interrupted: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}. Local day data remains available for recovery.");
+            diagnostics?.Write("ROLLOVER_INTERRUPTED", new { exchange = exchange.ToString(), instrument = instrument.ToString(), utcDate });
+            throw;
+        }
+        catch (Exception exception)
+        {
+            log.Warn($"Trade rollover processing failed: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}.");
+            log.Error(exception);
+            if (!dispatchStarted)
+            {
+                diagnostics?.Write("ROLLOVER_FAILED", new { exchange = exchange.ToString(), instrument = instrument.ToString(), utcDate }, exception);
+            }
+            throw;
+        }
     }
 
     private async Task DispatchFinalizedFileAsync(
@@ -560,13 +663,23 @@ public sealed class TradeScratchCheckpointLifecycle(
         Instrument instrument,
         DateOnly utcDate,
         string finalizedPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RolloverDiagnosticContext? context = null,
+        bool recordDispatch = true)
     {
+        if (finalizedPath.EndsWith(".pending.jsonl", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         Exception? dispatchError = null;
         try
         {
             await tradeFinalizedFileDispatcher.DispatchAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
-            _dispatchedDays.Add((exchange, instrument, utcDate));
+            if (recordDispatch)
+            {
+                _dispatchedDays.Add((exchange, instrument, utcDate));
+            }
         }
         catch (Exception exception)
         {
@@ -577,7 +690,10 @@ public sealed class TradeScratchCheckpointLifecycle(
         {
             if (diagnostics?.Enabled == true)
             {
-                _rolloverDiagnostics.TryGetValue((exchange, instrument, utcDate), out var context);
+                if (context is null)
+                {
+                    _rolloverDiagnostics.TryGetValue((exchange, instrument, utcDate), out context);
+                }
                 diagnostics.Write(dispatchError is null ? "ROLLOVER_COMPLETED" : "ROLLOVER_FAILED", new
                 {
                     exchange = exchange.ToString(),
@@ -671,6 +787,10 @@ public sealed class TradeScratchCheckpointLifecycle(
                 result = partialFinalizedPath;
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             var partialFinalizedPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate);
@@ -753,6 +873,10 @@ public sealed class TradeScratchCheckpointLifecycle(
                     result.Add(new TradeGapRepairPlan(endBoundaryGap.Value.Gap, endBoundaryGap.Value.AffectedRange));
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 log.Warn($"Trade rollover boundary resolution failed: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}. Continuing without boundary repair planning.");
@@ -801,6 +925,10 @@ public sealed class TradeScratchCheckpointLifecycle(
                 .ConfigureAwait(false);
 
             log.Info($"Trade rollover healing attempt completed: exchange={exchange}, instrument={instrument}, path={finalizedPath}, requestedRange={missingTradeIds.FirstTradeId}-{missingTradeIds.LastTradeId}, outcome={healResult.Outcome}, fullCoverage={healResult.HasFullRequestedCoverage}.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

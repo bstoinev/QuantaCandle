@@ -20,6 +20,12 @@ public sealed class TradeIngestWorker(
     ILogMachina<TradeIngestWorker> log)
 {
     /// <summary>
+    /// Starts supervised historical processing separately from channel draining and scratch persistence.
+    /// </summary>
+    public Task RunFinalizedFiles(ExchangeId exchange, IReadOnlyList<Instrument> instruments, CancellationToken cancellationToken) =>
+        Task.Run(() => tradeCheckpointLifecycle.RunFinalizedFiles(exchange, instruments, cancellationToken) ?? Task.CompletedTask, cancellationToken);
+
+    /// <summary>
     /// Drains on normal cancellation, but honors an explicit abort deadline during final persistence.
     /// </summary>
     public async Task Run(ChannelReader<TradeInfo> reader, CollectorOptions options, CancellationToken stoppingToken, CancellationToken shutdownAbortToken = default)

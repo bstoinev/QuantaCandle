@@ -37,6 +37,12 @@ public static class TradeLocalDailyFilePath
     }
 
     /// <summary>
+    /// Builds the durable pending path for a closed UTC day awaiting background healing.
+    /// </summary>
+    public static string BuildPending(string localRootDirectory, ExchangeId exchange, Instrument instrument, DateOnly utcDate) =>
+        Path.Combine(localRootDirectory, exchange.ToString(), instrument.ToString(), $"{utcDate:yyyy-MM-dd}.pending.jsonl");
+
+    /// <summary>
     /// Builds the local scratch JSONL path for one instrument.
     /// </summary>
     public static string BuildScratch(string localRootDirectory, ExchangeId exchange, Instrument instrument)

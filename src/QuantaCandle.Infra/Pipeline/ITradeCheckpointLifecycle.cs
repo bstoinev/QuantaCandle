@@ -8,6 +8,11 @@ namespace QuantaCandle.Infra.Pipeline;
 public interface ITradeCheckpointLifecycle
 {
     /// <summary>
+    /// Processes durable pending day files independently of live checkpoints until canceled.
+    /// </summary>
+    Task RunFinalizedFiles(ExchangeId exchange, IReadOnlyList<Instrument> instruments, CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
     /// Tracks trades that were accepted by the ingest pipeline and are eligible for checkpointing.
     /// Returns the current total count of trades retained in the recorder-owned in-memory checkpoint cache.
     /// </summary>

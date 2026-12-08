@@ -158,13 +158,13 @@ public sealed class TradeIngestWorkerTests
     [Fact]
     public async Task NotReachedCheckpointDoesNotLogStatistics()
     {
-        using var stoppingCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         var options = CreateOptions(batchSize: 3, checkpointInterval: TimeSpan.FromHours(1));
         var checkpointLifecycle = new RecordingCheckpointLifecycle();
         var worker = CreateWorker(options, new InMemoryIngestionStateStore(), new CheckpointSignal(), checkpointLifecycle, cacheSize: 10, out _, out var logMoq);
         var channel = Channel.CreateUnbounded<TradeInfo>();
+        channel.Writer.Complete();
 
-        await worker.Run(channel.Reader, options, stoppingCts.Token);
+        await worker.Run(channel.Reader, options, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, checkpointLifecycle.CheckpointCallCount);
         logMoq.Verify(mock => mock.Info(It.IsAny<string>()), Times.Never);
@@ -307,6 +307,7 @@ public sealed class TradeIngestWorkerTests
         var options = CreateOptions(batchSize: 1, checkpointInterval: TimeSpan.FromHours(1));
         var checkpointLifecycle = new RecordingCheckpointLifecycle
         {
+            AppendObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
             CheckpointResult = true,
             OnSnapshotDispatch = stoppingCts.Cancel,
         };
@@ -316,6 +317,7 @@ public sealed class TradeIngestWorkerTests
         var run = worker.Run(channel.Reader, options, stoppingCts.Token);
 
         await channel.Writer.WriteAsync(CreateTrade("0", options.Instruments[0], new DateTimeOffset(2026, 3, 12, 0, 0, 0, TimeSpan.Zero)), TestContext.Current.CancellationToken);
+        await checkpointLifecycle.AppendObserved.Task.WaitAsync(stoppingCts.Token);
         checkpointSignal.Signal(CheckpointRequestKind.Snapshot);
 
         await run;

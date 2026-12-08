@@ -375,7 +375,7 @@ public sealed class LocalFileTradeGapHealer : ITradeGapHealer
         catch
         {
             RollBackAppliedChanges(appliedChanges);
-            CleanupStageArtifacts(stagedFiles);
+            // ReplaceFile can fail after moving the original to its backup name. Preserve both artifacts for recovery.
             throw;
         }
 
@@ -747,15 +747,21 @@ public sealed class LocalFileTradeGapHealer : ITradeGapHealer
         private readonly IStagingObserver? _stagingObserver = stagingObserver;
         private StagedFile? _stagedFile;
         private StreamWriter? _writer;
+        private bool _preserveStageArtifacts;
 
         /// <summary>
-        /// Flushes the current staged output so external readers can observe durable progress before commit.
+        /// Flushes staged output for readers and requests a disk flush before committing the replacement.
         /// </summary>
         public async Task Flush(StagingCheckpointKind checkpointKind, CancellationToken cancellationToken)
         {
             if (_writer is not null)
             {
                 await _writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (checkpointKind == StagingCheckpointKind.Commit)
+                {
+                    ((FileStream)_writer.BaseStream).Flush(flushToDisk: true);
+                }
+
                 if (_stagedFile is not null && _stagingObserver is not null)
                 {
                     await _stagingObserver.OnCheckpoint(_stagedFile.TempPath, checkpointKind, cancellationToken).ConfigureAwait(false);
@@ -777,7 +783,16 @@ public sealed class LocalFileTradeGapHealer : ITradeGapHealer
                 throw new InvalidOperationException("No staged file was created for the current splice.");
             }
 
-            await ReplaceFilesAsync([_stagedFile]).ConfigureAwait(false);
+            try
+            {
+                await ReplaceFilesAsync([_stagedFile]).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                _preserveStageArtifacts = true;
+                throw new IOException($"Healing commit did not complete for '{_stagedFile.FullPath}'. Any remaining staging and backup files "
+                    + $"are preserved for manual recovery: '{_stagedFile.TempPath}', '{_stagedFile.BackupPath}'.", exception);
+            }
             return new TradeGapAffectedFile(_stagedFile.RelativePath, _stagedFile.TradingDay);
         }
 
@@ -789,7 +804,7 @@ public sealed class LocalFileTradeGapHealer : ITradeGapHealer
                 _writer = null;
             }
 
-            if (_stagedFile is not null)
+            if (_stagedFile is not null && !_preserveStageArtifacts)
             {
                 CleanupStageArtifacts([_stagedFile]);
             }

@@ -378,6 +378,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var finalizedPath = TradeLocalDailyFilePath.Build(localRoot, StubExchange, Instrument.Parse("BTC-USDT"), new DateOnly(2026, 3, 12));
             var payload = await File.ReadAllTextAsync(finalizedPath, CancellationToken.None);
@@ -416,6 +417,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var finalizedPath = TradeLocalDailyFilePath.Build(localRoot, StubExchange, Instrument.Parse("BTC-USDT"), new DateOnly(2026, 3, 12));
             var payload = await File.ReadAllTextAsync(finalizedPath, CancellationToken.None);
@@ -453,6 +455,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var partialPath = TradeLocalDailyFilePath.BuildPartial(localRoot, StubExchange, Instrument.Parse("BTC-USDT"), new DateOnly(2026, 3, 12));
             var payload = await File.ReadAllTextAsync(partialPath, CancellationToken.None);
@@ -492,6 +495,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var finalizedPath = TradeLocalDailyFilePath.Build(localRoot, StubExchange, instrument, new DateOnly(2026, 3, 12));
 
@@ -531,6 +535,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var partialPath = TradeLocalDailyFilePath.BuildPartial(localRoot, StubExchange, instrument, new DateOnly(2026, 3, 12));
             var payload = await File.ReadAllTextAsync(partialPath, CancellationToken.None);
@@ -569,6 +574,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             ], CancellationToken.None);
 
             await lifecycle.CheckpointActive(CancellationToken.None);
+            await ProcessPendingRollover(lifecycle, dispatcher);
 
             var finalizedPath = TradeLocalDailyFilePath.Build(localRoot, StubExchange, instrument, new DateOnly(2026, 3, 12));
             var payload = await File.ReadAllTextAsync(finalizedPath, CancellationToken.None);
@@ -1148,6 +1154,24 @@ public sealed class TradeScratchCheckpointLifecycleTests
         return (result, stateStore, logMoq);
     }
 
+    /// <summary>
+    /// Waits for background publication before asserting the healed file and stops the historical worker deterministically.
+    /// </summary>
+    private static async Task ProcessPendingRollover(TradeScratchCheckpointLifecycle lifecycle, RecordingTradeFinalizedFileDispatcher dispatcher)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var worker = lifecycle.RunFinalizedFiles(StubExchange, [Instrument.Parse("BTC-USDT")], cancellation.Token);
+        try
+        {
+            await dispatcher.NextDispatch.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+        }
+    }
+
     private static Mock<ITradeDayBoundaryResolver> CreateBoundaryResolverMock(TradeDayBoundary boundary)
     {
         var result = new Mock<ITradeDayBoundaryResolver>(MockBehavior.Strict);
@@ -1221,9 +1245,13 @@ public sealed class TradeScratchCheckpointLifecycleTests
     {
         public List<DispatchCall> Dispatches { get; } = [];
 
+        public TaskCompletionSource<DispatchCall> NextDispatch { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public ValueTask DispatchAsync(ExchangeId exchange, Instrument instrument, DateOnly utcDate, string finalizedFilePath, CancellationToken cancellationToken)
         {
-            Dispatches.Add(new DispatchCall(exchange, instrument, utcDate, finalizedFilePath, File.Exists(finalizedFilePath)));
+            var call = new DispatchCall(exchange, instrument, utcDate, finalizedFilePath, File.Exists(finalizedFilePath));
+            Dispatches.Add(call);
+            NextDispatch.TrySetResult(call);
             return ValueTask.CompletedTask;
         }
     }

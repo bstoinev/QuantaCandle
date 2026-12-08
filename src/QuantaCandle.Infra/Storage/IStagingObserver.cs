@@ -6,7 +6,7 @@
 internal interface IStagingObserver
 {
     /// <summary>
-    /// Observes a staged file checkpoint after its contents were flushed to disk.
+    /// Observes flushed writer buffers; the commit checkpoint also follows a disk flush request.
     /// </summary>
     ValueTask OnCheckpoint(string tempPath, StagingCheckpointKind checkpointKind, CancellationToken cancellationToken);
 }

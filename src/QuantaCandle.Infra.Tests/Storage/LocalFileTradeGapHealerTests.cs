@@ -211,6 +211,44 @@ public sealed class LocalFileTradeGapHealerTests
     }
 
     [Fact]
+    public async Task FailedReplacementPreservesOriginalAndStagingForInspection()
+    {
+        var rootDirectory = CreateRootDirectory();
+        FileStream? replacementLock = null;
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var relativePath = Path.Combine("BTC-USDT", "2026-03-28.pending.jsonl");
+            var fullPath = Path.Combine(rootDirectory, relativePath);
+            var original = new[] { CreateTrade(100), CreateTrade(102) };
+            await TradeJsonlFile.AppendTrades(fullPath, original, token);
+            var observer = new Mock<IStagingObserver>();
+            observer.Setup(value => value.OnCheckpoint(It.IsAny<string>(), It.IsAny<StagingCheckpointKind>(), It.IsAny<CancellationToken>()))
+                .Callback<string, StagingCheckpointKind, CancellationToken>((path, kind, ct) =>
+                {
+                    if (kind == StagingCheckpointKind.Commit)
+                    {
+                        // Deny deletion of the replacement while allowing its writer to finish and close normally.
+                        replacementLock = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    }
+                }).Returns(ValueTask.CompletedTask);
+            var healer = new LocalFileTradeGapHealer(new RecordingTradeGapFetchClient([CreateTrade(101)]), CreateLog(), observer.Object);
+            await Assert.ThrowsAsync<IOException>(async () => await healer.Heal(CreateRequest(rootDirectory, 101, 101, relativePath), token));
+            replacementLock!.Dispose();
+            replacementLock = null;
+
+            Assert.Equal(original, await TradeJsonlFile.ReadTrades(fullPath, token));
+            var stagedPath = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(fullPath)!, "*.healing.*.tmp"));
+            Assert.Equal([CreateTrade(100), CreateTrade(101), CreateTrade(102)], await TradeJsonlFile.ReadTrades(stagedPath, token));
+        }
+        finally
+        {
+            replacementLock?.Dispose();
+            DeleteRootDirectory(rootDirectory);
+        }
+    }
+
+    [Fact]
     public async Task FlushesStagingFileAfterEachFetchedPageBeforeCommit()
     {
         var rootDirectory = CreateRootDirectory();

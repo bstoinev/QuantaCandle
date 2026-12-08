@@ -15,13 +15,17 @@ internal sealed class TradeScratchReplayFilter
     /// <summary>
     /// Finds replayed identities without retaining identities outside the incoming batch.
     /// </summary>
-    public static async Task<TradeInfo[]> FindUnrecorded(string path, IReadOnlyList<TradeInfo> trades, CancellationToken cancellationToken)
+    public static async Task<TradeInfo[]> FindUnrecorded(string path, IReadOnlyList<TradeInfo> trades, CancellationToken cancellationToken,
+        bool requireExistingFile = false)
     {
         var candidates = trades.Select(trade => trade.Key.TradeId).ToHashSet(StringComparer.Ordinal);
-        if (File.Exists(path))
+        if (requireExistingFile || File.Exists(path))
         {
+            // A finalized-file healer may atomically replace or promote the path while this reader validates replay.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(stream);
             var lineNumber = 0;
-            await foreach (var line in File.ReadLinesAsync(path, cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
             {
                 lineNumber++;
                 if (!string.IsNullOrWhiteSpace(line))

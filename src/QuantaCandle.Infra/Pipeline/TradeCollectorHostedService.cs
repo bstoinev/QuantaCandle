@@ -91,6 +91,8 @@ public sealed class TradeCollectorHostedService(
 
         using var collectorCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var collectorToken = collectorCts.Token;
+        using var finalizedFilesCts = new CancellationTokenSource();
+        var finalizedFilesTask = ingestWorker.RunFinalizedFiles(tradeSource.Exchange, options.Instruments, finalizedFilesCts.Token);
 
         var pipelines = new List<(Channel<TradeInfo> Channel, Task CollectorTask, Task IngestTask)>(options.Instruments.Count);
 
@@ -102,17 +104,48 @@ public sealed class TradeCollectorHostedService(
             pipelines.Add((channel, collectorTask, ingestTask));
         }
 
-        await MonitorRuntime(pipelines, collectorCts, stoppingToken).ConfigureAwait(false);
+        Exception? runtimeError = null;
+        try
+        {
+            await MonitorRuntime(pipelines, collectorCts, stoppingToken, finalizedFilesTask).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            runtimeError = exception;
+            throw;
+        }
+        finally
+        {
+            // Live channel draining and final scratch persistence finish before historical work is joined.
+            finalizedFilesCts.Cancel();
+            try
+            {
+                await finalizedFilesTask.WaitAsync(_shutdownAbort.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (finalizedFilesCts.IsCancellationRequested && !_shutdownAbort.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception) when (runtimeError is not null)
+            {
+                if (!ReferenceEquals(exception, runtimeError))
+                {
+                    log.Warn("Finalized-file worker failed during runtime cleanup.");
+                    log.Error(exception);
+                }
+            }
+        }
     }
 
     private async Task MonitorRuntime(
         IReadOnlyList<(Channel<TradeInfo> Channel, Task CollectorTask, Task IngestTask)> pipelines,
         CancellationTokenSource collectorCts,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken,
+        Task finalizedFilesTask)
     {
         var activeCollectors = pipelines.Select(static pipeline => pipeline.CollectorTask).ToHashSet();
         var activeIngests = pipelines.Select(static pipeline => pipeline.IngestTask).ToHashSet();
         var shutdownTask = Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
+        var monitorFinalizedFiles = true;
 
         while (activeCollectors.Count != 0 || activeIngests.Count != 0)
         {
@@ -126,12 +159,28 @@ public sealed class TradeCollectorHostedService(
             monitoredTasks.AddRange(activeCollectors);
             monitoredTasks.AddRange(activeIngests);
             monitoredTasks.Add(shutdownTask);
+            if (monitorFinalizedFiles)
+            {
+                monitoredTasks.Add(finalizedFilesTask);
+            }
 
             var completedTask = await Task.WhenAny(monitoredTasks).ConfigureAwait(false);
             if (completedTask == shutdownTask || stoppingToken.IsCancellationRequested)
             {
                 await Shutdown(pipelines, collectorCts).ConfigureAwait(false);
                 break;
+            }
+
+            if (completedTask == finalizedFilesTask)
+            {
+                monitorFinalizedFiles = false;
+                var fatalException = GetFatalException(finalizedFilesTask, stoppingToken);
+                if (fatalException is not null)
+                {
+                    await FailRuntime(pipelines, collectorCts, finalizedFilesTask, fatalException).ConfigureAwait(false);
+                }
+
+                continue;
             }
 
             var pipeline = pipelines.First(pipeline => pipeline.CollectorTask == completedTask || pipeline.IngestTask == completedTask);
