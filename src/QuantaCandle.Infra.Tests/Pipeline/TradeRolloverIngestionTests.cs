@@ -27,7 +27,7 @@ public sealed class TradeRolloverIngestionTests
 
     private static string CreateRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Rollover.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Rollover.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -276,7 +276,7 @@ public sealed class TradeRolloverIngestionTests
             }
 
             await service.StopAsync(CancellationToken.None).WaitAsync(Timeout, TestContext.Current.CancellationToken);
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -334,7 +334,7 @@ public sealed class TradeRolloverIngestionTests
         {
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.WaitAsync(Timeout, TestContext.Current.CancellationToken));
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -373,7 +373,7 @@ public sealed class TradeRolloverIngestionTests
         {
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.WaitAsync(Timeout, token));
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -436,7 +436,7 @@ public sealed class TradeRolloverIngestionTests
         {
             restartCancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => restartedWorker.WaitAsync(Timeout, token));
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -462,7 +462,7 @@ public sealed class TradeRolloverIngestionTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -509,7 +509,7 @@ public sealed class TradeRolloverIngestionTests
         {
             workerCancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.WaitAsync(token));
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -551,7 +551,7 @@ public sealed class TradeRolloverIngestionTests
             {
             }
 
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 }

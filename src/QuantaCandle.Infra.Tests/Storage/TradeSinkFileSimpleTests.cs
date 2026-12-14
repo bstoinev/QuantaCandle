@@ -11,7 +11,7 @@ public sealed class TradeSinkFileSimpleTests
     [Fact]
     public async Task DispatchUsesExistingFinalizedDailyFile()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
 
         try
         {
@@ -33,7 +33,7 @@ public sealed class TradeSinkFileSimpleTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }
@@ -41,7 +41,7 @@ public sealed class TradeSinkFileSimpleTests
     [Fact]
     public async Task DispatchRejectsUnexpectedFinalizedPath()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
 
         try
         {
@@ -58,7 +58,7 @@ public sealed class TradeSinkFileSimpleTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }
@@ -66,7 +66,7 @@ public sealed class TradeSinkFileSimpleTests
     [Fact]
     public async Task DispatchRejectsScratchPath()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
 
         try
         {
@@ -83,7 +83,7 @@ public sealed class TradeSinkFileSimpleTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }
@@ -91,7 +91,7 @@ public sealed class TradeSinkFileSimpleTests
     [Fact]
     public async Task SnapshotDispatchAcceptsTimestampedSnapshotPathWithoutDeletingIt()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
 
         try
         {
@@ -112,7 +112,7 @@ public sealed class TradeSinkFileSimpleTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }

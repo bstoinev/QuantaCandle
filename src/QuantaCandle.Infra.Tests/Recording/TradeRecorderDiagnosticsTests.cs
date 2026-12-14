@@ -23,7 +23,7 @@ public sealed class TradeRecorderDiagnosticsTests
 
     private static string CreateRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Diagnostics.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Diagnostics.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -70,7 +70,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -99,7 +99,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -152,7 +152,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -175,7 +175,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -331,7 +331,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -365,7 +365,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -398,7 +398,7 @@ public sealed class TradeRecorderDiagnosticsTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 }

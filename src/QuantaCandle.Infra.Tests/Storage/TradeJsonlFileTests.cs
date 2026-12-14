@@ -12,7 +12,7 @@ public sealed class TradeJsonlFileTests
     public async Task AppendTradesWritesIsBuyerMakerIntoJsonlRows()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        var rootDirectory = Path.Combine(Path.GetTempPath(), "QuantaCandle.TradeJsonlFileTests", Guid.NewGuid().ToString("N"));
+        var rootDirectory = ProjectArtifacts.CreateDirectory("QuantaCandle.TradeJsonlFileTests-").FullName;
         Directory.CreateDirectory(rootDirectory);
 
         try
@@ -44,7 +44,7 @@ public sealed class TradeJsonlFileTests
         {
             if (Directory.Exists(rootDirectory))
             {
-                Directory.Delete(rootDirectory, true);
+                ProjectArtifacts.DeleteDirectory(rootDirectory);
             }
         }
     }
@@ -94,7 +94,7 @@ public sealed class TradeJsonlFileTests
     public async Task RoundtripPreservesIsBuyerMaker()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        var rootDirectory = Path.Combine(Path.GetTempPath(), "QuantaCandle.TradeJsonlFileTests", Guid.NewGuid().ToString("N"));
+        var rootDirectory = ProjectArtifacts.CreateDirectory("QuantaCandle.TradeJsonlFileTests-").FullName;
         Directory.CreateDirectory(rootDirectory);
 
         try
@@ -126,7 +126,7 @@ public sealed class TradeJsonlFileTests
         {
             if (Directory.Exists(rootDirectory))
             {
-                Directory.Delete(rootDirectory, true);
+                ProjectArtifacts.DeleteDirectory(rootDirectory);
             }
         }
     }

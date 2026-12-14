@@ -559,7 +559,7 @@ public sealed class LocalFileTradeGapHealerTests
 
     private static string CreateRootDirectory()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.LocalFileTradeGapHealerTests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.LocalFileTradeGapHealerTests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -568,7 +568,7 @@ public sealed class LocalFileTradeGapHealerTests
     {
         if (Directory.Exists(rootDirectory))
         {
-            Directory.Delete(rootDirectory, true);
+            ProjectArtifacts.DeleteDirectory(rootDirectory);
         }
     }
 

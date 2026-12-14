@@ -74,7 +74,7 @@ public sealed class TradeRecorderDiagnosticLoggingTests
 
         public string DiagnosticPath => Path.Combine(Root, "logs", "tr-diag.log");
         public string OperationalPath => Path.Combine(Root, "logs", "trade-recorder.log");
-        public string Root { get; } = Path.Combine(Path.GetTempPath(), "QuantaCandle.DiagnosticLogging.Tests", Guid.NewGuid().ToString("N"));
+        public string Root { get; } = ProjectArtifacts.CreateDirectory("QuantaCandle.DiagnosticLogging.Tests-").FullName;
 
         /// <summary>
         /// Loads the application configuration, retaining rules, layouts, wrappers, and archive policies.
@@ -110,7 +110,7 @@ public sealed class TradeRecorderDiagnosticLoggingTests
                 {
                     LogManager.ThrowConfigExceptions = _originalThrowConfigExceptions;
                     LogManager.ThrowExceptions = _originalThrowExceptions;
-                    Directory.Delete(Root, true);
+                    ProjectArtifacts.DeleteDirectory(Root);
                 }
             }
         }

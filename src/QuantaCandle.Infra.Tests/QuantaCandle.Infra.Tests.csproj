@@ -36,4 +36,9 @@
         <ProjectReference Include="..\QuantaCandle.TradeRecorder\QuantaCandle.TradeRecorder.csproj" ReferenceOutputAssembly="false" />
     </ItemGroup>
 
+    <ItemGroup>
+        <Compile Include="../../tests/ProjectArtifacts.cs" Link="ProjectArtifacts.cs" />
+        <Using Include="QuantaCandle.Testing" />
+    </ItemGroup>
+
 </Project>

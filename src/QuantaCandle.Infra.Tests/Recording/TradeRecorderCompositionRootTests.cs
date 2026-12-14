@@ -26,7 +26,7 @@ public sealed class TradeRecorderCompositionRootTests
     [InlineData(false)]
     public async Task ConfiguredDiagnosticsEmitsStartupBeforeCollectionBegins(bool enabled, params string[] diagnosticsArguments)
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Diagnostics.Composition.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Diagnostics.Composition.Tests-").FullName;
         Directory.CreateDirectory(root);
         try
         {
@@ -79,7 +79,7 @@ public sealed class TradeRecorderCompositionRootTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 

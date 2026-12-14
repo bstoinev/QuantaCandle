@@ -261,6 +261,10 @@ TradeRecorder is expected to run continuously and process large volumes of trade
 - Avoid excessively elaborate test infrastructure.
 - Preserve existing test coverage when refactoring.
 
+### Temporary test artifacts
+
+Keep test and replay scratch in a unique project-scoped run or test directory. Release handles and clean up owned scratch on success and failure using finally or disposal. Before recursive cleanup, verify ownership and containment, refuse links and reparse points, and report the exact path if cleanup fails. Preserve explicitly requested outputs and retain scratch only with a documented opt-in. Never sweep shared roots, prior runs, concurrent runs, or caller-provided paths.
+
 ### Critical scenarios
 
 When relevant to a change, cover:

@@ -1228,7 +1228,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
 
     private static string CreateTempDirectory()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -1237,7 +1237,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
     {
         if (Directory.Exists(path))
         {
-            Directory.Delete(path, recursive: true);
+            ProjectArtifacts.DeleteDirectory(path);
         }
     }
 

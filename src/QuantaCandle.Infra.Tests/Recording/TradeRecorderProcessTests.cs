@@ -13,7 +13,7 @@ public sealed class TradeRecorderProcessTests
 {
     private static string CreateRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Recorder.Process.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Recorder.Process.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -52,6 +52,7 @@ public sealed class TradeRecorderProcessTests
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        ProjectArtifacts.ConfigureChild(startInfo);
         using var process = Process.Start(startInfo)!;
         var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
         var error = process.StandardError.ReadToEndAsync(timeout.Token);
@@ -110,7 +111,7 @@ public sealed class TradeRecorderProcessTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -135,7 +136,7 @@ public sealed class TradeRecorderProcessTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 }

@@ -22,7 +22,7 @@ public sealed class ExecutableFlowValidationTests
     [Fact]
     public async Task CollectThenGenerateCreatesCandleFilesWithoutNetworkDependency()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
         var tradeDirectory = Path.Combine(root, "trade-data");
 
         Directory.CreateDirectory(tradeDirectory);
@@ -56,7 +56,7 @@ public sealed class ExecutableFlowValidationTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }

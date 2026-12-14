@@ -72,6 +72,7 @@ public sealed class TradeRolloverCrashTests
         startInfo.Environment[ChildRootVariable] = root;
         startInfo.Environment[ChildStageVariable] = stage;
         startInfo.Environment[ChildPipeVariable] = pipeName;
+        ProjectArtifacts.ConfigureChild(startInfo);
         using var process = Process.Start(startInfo)!;
         var output = process.StandardOutput.ReadToEndAsync(token);
         var error = process.StandardError.ReadToEndAsync(token);
@@ -115,7 +116,7 @@ public sealed class TradeRolloverCrashTests
     [InlineData("dispatched")]
     public async Task AbruptTerminationRecoversWithoutPublishingStagingOrLosingCheckpointedTrades(string stage)
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Rollover.Crash.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Rollover.Crash.Tests-").FullName;
         Directory.CreateDirectory(root);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -213,7 +214,7 @@ public sealed class TradeRolloverCrashTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 

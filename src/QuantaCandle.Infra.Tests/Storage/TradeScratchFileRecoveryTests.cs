@@ -20,7 +20,7 @@ public sealed class TradeScratchFileRecoveryTests
 
     private static string CreateRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Recovery.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Recovery.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -42,7 +42,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -62,7 +62,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -86,7 +86,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -118,7 +118,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -142,7 +142,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -171,7 +171,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 
@@ -192,7 +192,7 @@ public sealed class TradeScratchFileRecoveryTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            ProjectArtifacts.DeleteDirectory(root);
         }
     }
 }

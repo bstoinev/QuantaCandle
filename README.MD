@@ -28,6 +28,10 @@ bash setup-hooks.sh
 
 See `GIT_HOOKS.md` for hook behavior.
 
+## Temporary test artifacts
+
+Run `pwsh -NoProfile -File tests/Test-Solution.ps1 -c Release` from the checkout root. Test scratch lives under an ignored `test-artifacts/` directory and is removed on normal success or failure. Set `QUANTACANDLE_KEEP_ARTIFACTS=1` to retain scratch or `QUANTACANDLE_ARTIFACT_ROOT` to change its location. Explicit reports (for example `--logger trx`) are kept separately. A forced stop or file lock can prevent cleanup; later runs leave previous run directories alone.
+
 ## Executables
 
 ### `QuantaCandle.TradeRecorder` / `tr`

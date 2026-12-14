@@ -27,7 +27,7 @@ public sealed class TradeLocalDailyFilePathTests
     [Fact]
     public async Task DiscoverCompletedScansOnlyTheExchangeAwareInstrumentDirectory()
     {
-        var root = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var root = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
 
         try
         {
@@ -57,7 +57,7 @@ public sealed class TradeLocalDailyFilePathTests
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                ProjectArtifacts.DeleteDirectory(root);
             }
         }
     }

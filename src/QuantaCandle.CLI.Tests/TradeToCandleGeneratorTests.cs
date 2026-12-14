@@ -670,7 +670,7 @@ public sealed class TradeToCandleGeneratorTests
 
     private static string CreateTempRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.Infra.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.Infra.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -679,7 +679,7 @@ public sealed class TradeToCandleGeneratorTests
     {
         if (Directory.Exists(path))
         {
-            Directory.Delete(path, recursive: true);
+            ProjectArtifacts.DeleteDirectory(path);
         }
     }
 

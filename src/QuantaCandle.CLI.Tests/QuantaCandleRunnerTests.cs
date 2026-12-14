@@ -1284,7 +1284,7 @@ public sealed class QuantaCandleRunnerTests
 
     private static string CreateTempRoot()
     {
-        var result = Path.Combine(Path.GetTempPath(), "QuantaCandle.CLI.Tests", Guid.NewGuid().ToString("N"));
+        var result = ProjectArtifacts.CreateDirectory("QuantaCandle.CLI.Tests-").FullName;
         Directory.CreateDirectory(result);
         return result;
     }
@@ -1293,7 +1293,7 @@ public sealed class QuantaCandleRunnerTests
     {
         if (Directory.Exists(path))
         {
-            Directory.Delete(path, recursive: true);
+            ProjectArtifacts.DeleteDirectory(path);
         }
     }
 
