@@ -25,6 +25,7 @@ public sealed class BinanceTradeSource : ITradeSource
     private readonly ITradeRecorderDiagnostics? _diagnostics;
     private readonly BinanceTradeSourceOptions _options;
     private readonly Func<Instrument, ChannelWriter<TradeInfo>, CancellationToken, Task> _tradeProducer;
+    private readonly Func<Uri, CancellationToken, Task<WebSocket>> _connect;
 
     /// <summary>
     /// Initializes the Binance live trade source.
@@ -36,16 +37,18 @@ public sealed class BinanceTradeSource : ITradeSource
     }
 
     /// <summary>
-    /// Initializes the Binance live trade source with a test producer override.
+    /// Initializes the Binance live trade source with a producer or transport override.
     /// </summary>
     internal BinanceTradeSource(
         BinanceTradeSourceOptions options,
         ILogMachina<BinanceTradeSource> log,
-        Func<Instrument, ChannelWriter<TradeInfo>, CancellationToken, Task>? tradeProducer)
+        Func<Instrument, ChannelWriter<TradeInfo>, CancellationToken, Task>? tradeProducer,
+        Func<Uri, CancellationToken, Task<WebSocket>>? connect = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _tradeProducer = tradeProducer ?? ProduceTradesAsync;
+        _connect = connect ?? ConnectAsync;
     }
 
     public ExchangeId Exchange => _binanceExchange;
@@ -97,10 +100,11 @@ public sealed class BinanceTradeSource : ITradeSource
     }
 
     private async IAsyncEnumerable<TradeInfo> ReadTradesAsync(
-        ClientWebSocket ws,
+        WebSocket ws,
         Instrument instrument,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var expectedSymbol = BinanceSymbol.ToRestSymbol(instrument);
         var loggedFirstMessage = false;
         var loggedFirstParseFailure = false;
         var buffer = ArrayPool<byte>.Shared.Rent(_options.ReceiveBufferSize);
@@ -139,10 +143,14 @@ public sealed class BinanceTradeSource : ITradeSource
                         _log.Warn($"Failed to parse Binance trade message for {instrument}: {snippet}");
                     }
                 }
-                else
+                else if (dto.EventType == "trade" && dto.Symbol == expectedSymbol)
                 {
                     var trade = Map(dto, instrument);
                     yield return trade;
+                }
+                else
+                {
+                    _log.Warn($"Ignoring Binance message with unexpected event or symbol for {instrument}.");
                 }
             }
         }
@@ -189,7 +197,7 @@ public sealed class BinanceTradeSource : ITradeSource
         return new TradeInfo(key, timestamp, price, quantity, dto.BuyerIsMaker);
     }
 
-    private static async Task<string?> ReceiveTextMessageAsync(ClientWebSocket ws, byte[] buffer, CancellationToken cancellationToken)
+    private static async Task<string?> ReceiveTextMessageAsync(WebSocket ws, byte[] buffer, CancellationToken cancellationToken)
     {
         using var stream = new MemoryStream();
 
@@ -229,6 +237,23 @@ public sealed class BinanceTradeSource : ITradeSource
         return result;
     }
 
+    private static async Task<WebSocket> ConnectAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        var socket = new ClientWebSocket();
+        socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        socket.Options.Proxy = null;
+        try
+        {
+            await socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
     private async Task ProduceTradesAsync(Instrument instrument, ChannelWriter<TradeInfo> writer, CancellationToken cancellationToken)
     {
         var connectedPreviously = false;
@@ -241,13 +266,9 @@ public sealed class BinanceTradeSource : ITradeSource
             {
                 _log.Debug($"Connecting to Binance...");
 
-                using var ws = new ClientWebSocket();
-                ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-                ws.Options.Proxy = null;
-
                 try
                 {
-                    await ws.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
+                    using var ws = await _connect(uri, cancellationToken).ConfigureAwait(false);
                     _log.Info($"Connected to Binance trade stream: {uri}");
                     if (_diagnostics?.Enabled == true)
                     {
