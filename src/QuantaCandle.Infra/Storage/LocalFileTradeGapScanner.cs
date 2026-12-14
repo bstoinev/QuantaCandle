@@ -8,16 +8,10 @@ namespace QuantaCandle.Infra.Storage;
 /// </summary>
 public sealed class LocalFileTradeGapScanner : ITradeGapScanner
 {
+    /// <summary>
+    /// Identifies trades whose numeric IDs share one independent sequence.
+    /// </summary>
     private readonly record struct StreamKey(ExchangeId Exchange, Instrument Symbol);
-
-    private readonly record struct ScannedTrade(
-        ExchangeId Exchange,
-        Instrument Symbol,
-        string TradeId,
-        long NumericTradeId,
-        DateTimeOffset Timestamp,
-        string RelativeFilePath,
-        int LineNumber);
 
     /// <summary>
     /// Executes a scan over the requested local file set.
@@ -28,7 +22,7 @@ public sealed class LocalFileTradeGapScanner : ITradeGapScanner
 
         var rootDirectory = request.RootDirectory;
         var scannedFiles = ResolveFilesToScan(rootDirectory, request.CandidateFiles);
-        var tradesByStream = new Dictionary<StreamKey, List<ScannedTrade>>();
+        var intervalsByStream = new Dictionary<StreamKey, TradeIdIntervalCollection>();
         var affectedFiles = new List<TradeGapAffectedFile>(scannedFiles.Count);
         var affectedRanges = new List<TradeGapAffectedRange>();
         var detectedGaps = new List<TradeGap>();
@@ -59,13 +53,13 @@ public sealed class LocalFileTradeGapScanner : ITradeGapScanner
                 }
 
                 var streamKey = new StreamKey(trade.Key.Exchange, trade.Key.Symbol);
-                if (!tradesByStream.TryGetValue(streamKey, out var streamTrades))
+                if (!intervalsByStream.TryGetValue(streamKey, out var streamIntervals))
                 {
-                    streamTrades = [];
-                    tradesByStream[streamKey] = streamTrades;
+                    streamIntervals = new();
+                    intervalsByStream[streamKey] = streamIntervals;
                 }
 
-                streamTrades.Add(new ScannedTrade(
+                streamIntervals.Add(new TradeIdIntervalCollection.TradeBoundary(
                     trade.Key.Exchange,
                     trade.Key.Symbol,
                     trade.Key.TradeId,
@@ -76,7 +70,7 @@ public sealed class LocalFileTradeGapScanner : ITradeGapScanner
             }
         }
 
-        foreach (var pair in tradesByStream.OrderBy(pair => pair.Key.Symbol.ToString(), StringComparer.Ordinal).ThenBy(pair => pair.Key.Exchange.ToString(), StringComparer.Ordinal))
+        foreach (var pair in intervalsByStream.OrderBy(pair => pair.Key.Symbol.ToString(), StringComparer.Ordinal).ThenBy(pair => pair.Key.Exchange.ToString(), StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             AppendDetectedGaps(pair.Value, detectedGaps, affectedRanges);
@@ -92,49 +86,20 @@ public sealed class LocalFileTradeGapScanner : ITradeGapScanner
         return result;
     }
 
+    /// <summary>
+    /// Emits gaps between disjoint, non-adjacent intervals in numeric ID order.
+    /// Each previous endpoint is strictly below the next endpoint, making gap boundary arithmetic safe even near long.MaxValue.
+    /// </summary>
     private static void AppendDetectedGaps(
-        List<ScannedTrade> trades,
+        TradeIdIntervalCollection intervals,
         List<TradeGap> detectedGaps,
         List<TradeGapAffectedRange> affectedRanges)
     {
-        trades.Sort(static (left, right) =>
+        TradeIdIntervalCollection.TradeBoundary? previousTrade = null;
+        foreach (var interval in intervals.Intervals)
         {
-            var result = left.NumericTradeId.CompareTo(right.NumericTradeId);
-            if (result != 0)
-            {
-                return result;
-            }
-
-            result = left.Timestamp.CompareTo(right.Timestamp);
-            if (result != 0)
-            {
-                return result;
-            }
-
-            result = string.Compare(left.RelativeFilePath, right.RelativeFilePath, StringComparison.Ordinal);
-            if (result != 0)
-            {
-                return result;
-            }
-
-            return left.LineNumber.CompareTo(right.LineNumber);
-        });
-
-        ScannedTrade? previousTrade = null;
-        foreach (var trade in trades)
-        {
-            if (previousTrade is null)
-            {
-                previousTrade = trade;
-                continue;
-            }
-
-            if (trade.NumericTradeId == previousTrade.Value.NumericTradeId)
-            {
-                continue;
-            }
-
-            if (trade.NumericTradeId > previousTrade.Value.NumericTradeId + 1)
+            var trade = interval.First;
+            if (previousTrade is not null)
             {
                 var fromExclusive = new TradeWatermark(previousTrade.Value.TradeId, previousTrade.Value.Timestamp);
                 var toInclusive = new TradeWatermark(trade.TradeId, trade.Timestamp);
@@ -153,7 +118,7 @@ public sealed class LocalFileTradeGapScanner : ITradeGapScanner
                         new TradeGapBoundaryLocation(trade.RelativeFilePath, trade.LineNumber)));
             }
 
-            previousTrade = trade;
+            previousTrade = interval.Last;
         }
     }
 
