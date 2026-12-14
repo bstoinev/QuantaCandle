@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using QuantaCandle.Core.Trading;
 
 namespace QuantaCandle.CLI;
 
@@ -540,80 +541,14 @@ public sealed class TradeToCandleGenerator
         string instrument,
         DateTimeOffset openTime)
     {
-        CandleRow result;
-
-        if (startInclusive == endExclusive)
+        var bucket = new TradeCandleAccumulator();
+        for (var i = startInclusive; i < endExclusive; i++)
         {
-            result = new CandleRow(
-                exchange,
-                instrument,
-                timeframe,
-                openTime,
-                Open: null,
-                High: null,
-                Low: null,
-                Close: null,
-                BaseVolume: 0m,
-                QuoteVolume: 0m,
-                BuyQuoteVolume: 0m,
-                SellQuoteVolume: 0m,
-                TradeCount: 0);
+            var trade = uniqueTrades[i];
+            bucket.Add(trade.TimestampUtc, trade.TradeId, trade.Price, trade.Quantity, trade.BuyerIsMaker);
         }
-        else
-        {
-            var open = uniqueTrades[startInclusive].Price;
-            var close = uniqueTrades[endExclusive - 1].Price;
-            var high = open;
-            var low = open;
-            var baseVolume = 0m;
-            var quoteVolume = 0m;
-            var buyQuoteVolume = 0m;
-            var sellQuoteVolume = 0m;
-
-            for (var i = startInclusive; i < endExclusive; i++)
-            {
-                var trade = uniqueTrades[i];
-                if (trade.Price > high)
-                {
-                    high = trade.Price;
-                }
-
-                if (trade.Price < low)
-                {
-                    low = trade.Price;
-                }
-
-                var quoteVolumeContribution = trade.Price * trade.Quantity;
-                baseVolume += trade.Quantity;
-                quoteVolume += quoteVolumeContribution;
-
-                if (trade.BuyerIsMaker)
-                {
-                    sellQuoteVolume += quoteVolumeContribution;
-                }
-                else
-                {
-                    buyQuoteVolume += quoteVolumeContribution;
-                }
-            }
-
-            result = new CandleRow(
-                exchange,
-                instrument,
-                timeframe,
-                openTime,
-                open,
-                high,
-                low,
-                close,
-                baseVolume,
-                quoteVolume,
-                buyQuoteVolume,
-                sellQuoteVolume,
-                endExclusive - startInclusive);
-        }
-
-        return result;
+        return new(exchange, instrument, timeframe, openTime, bucket.Open, bucket.High, bucket.Low, bucket.Close,
+            bucket.BaseVolume, bucket.QuoteVolume, bucket.BuyQuoteVolume, bucket.SellQuoteVolume, bucket.TradeCount);
     }
 
     private static DateTimeOffset FloorToInterval(DateTimeOffset timestamp, TimeSpan interval)
