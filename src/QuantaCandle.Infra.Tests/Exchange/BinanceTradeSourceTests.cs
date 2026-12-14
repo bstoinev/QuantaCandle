@@ -23,41 +23,61 @@ public sealed class BinanceTradeSourceTests
         using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         var endpoint = (System.Net.IPEndPoint)listener.LocalEndpoint;
-        var firstConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var reconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var events = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var diagnostics = new Mock<ITradeRecorderDiagnostics>();
         diagnostics.SetupGet(value => value.Enabled).Returns(true);
         diagnostics.Setup(value => value.Write(It.IsAny<string>(), It.IsAny<object?>(), It.IsAny<Exception?>()))
-            .Callback<string, object?, Exception?>((eventName, details, error) =>
-            {
-                if (eventName == "CONNECTED")
-                {
-                    firstConnected.TrySetResult();
-                }
-                else if (eventName == "RECONNECTED")
-                {
-                    reconnected.TrySetResult();
-                }
-            });
+            .Callback<string, object?, Exception?>((name, _, _) => events.Enqueue(name));
         var source = new BinanceTradeSource(new BinanceTradeSourceOptions($"ws://127.0.0.1:{endpoint.Port}",
             TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(10), 1024), CreateLogMoq().Object, diagnostics.Object);
         await using var trades = source.GetLiveTrades(Instrument.Parse("BTC-USDT"), cancellation.Token).GetAsyncEnumerator(cancellation.Token);
-        var pendingTrade = trades.MoveNextAsync().AsTask();
-        using (var first = await listener.AcceptTcpClientAsync(cancellation.Token))
+
+        try
         {
-            await AcceptHandshake(first);
-            await firstConnected.Task.WaitAsync(cancellation.Token);
+            var firstTrade = trades.MoveNextAsync().AsTask();
+            using (var refused = await listener.AcceptTcpClientAsync(cancellation.Token))
+                await Handshake(refused, accept: false);
+
+            using (var first = await listener.AcceptTcpClientAsync(cancellation.Token))
+            {
+                using var socket = await Upgrade(first);
+                await SendTrade(socket, 1);
+                Assert.True(await firstTrade.WaitAsync(cancellation.Token));
+                Assert.Equal("1", trades.Current.Key.TradeId);
+                Assert.Equal(["CONNECTED"], events.ToArray());
+            }
+
+            var nextTrade = trades.MoveNextAsync().AsTask();
+            using var second = await listener.AcceptTcpClientAsync(cancellation.Token);
+            using var reconnected = await Upgrade(second);
+            await SendTrade(reconnected, 2);
+            Assert.True(await nextTrade.WaitAsync(cancellation.Token));
+            Assert.Equal("2", trades.Current.Key.TradeId);
+            Assert.Equal(["CONNECTED", "RECONNECTED"], events.ToArray());
+            diagnostics.Verify(value => value.Write("CONNECTED", It.IsAny<object?>(), null), Times.Once);
+            diagnostics.Verify(value => value.Write("RECONNECTED", It.IsAny<object?>(), null), Times.Once);
+        }
+        finally
+        {
+            // Dispose from a yielded trade. Cancellation of a pending read has its own producer-controlled test.
+            cancellation.Cancel();
         }
 
-        using var second = await listener.AcceptTcpClientAsync(cancellation.Token);
-        await AcceptHandshake(second);
-        await reconnected.Task.WaitAsync(cancellation.Token);
-        cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingTrade);
-        diagnostics.Verify(value => value.Write("CONNECTED", It.IsAny<object?>(), null), Times.Once);
-        diagnostics.Verify(value => value.Write("RECONNECTED", It.IsAny<object?>(), null), Times.Once);
+        async Task<System.Net.WebSockets.WebSocket> Upgrade(System.Net.Sockets.TcpClient client)
+        {
+            await Handshake(client, accept: true);
+            return System.Net.WebSockets.WebSocket.CreateFromStream(client.GetStream(), isServer: true,
+                subProtocol: null, keepAliveInterval: Timeout.InfiniteTimeSpan);
+        }
 
-        async Task AcceptHandshake(System.Net.Sockets.TcpClient client)
+        ValueTask SendTrade(System.Net.WebSockets.WebSocket socket, int id)
+        {
+            var payload = $$"""{"e":"trade","s":"BTCUSDT","t":{{id}},"p":"100","q":"1","T":1773352785118,"m":true}""";
+            return socket.SendAsync(System.Text.Encoding.UTF8.GetBytes(payload).AsMemory(),
+                System.Net.WebSockets.WebSocketMessageType.Text, endOfMessage: true, cancellation.Token);
+        }
+
+        async Task Handshake(System.Net.Sockets.TcpClient client, bool accept)
         {
             var stream = client.GetStream();
             using var reader = new StreamReader(stream, System.Text.Encoding.ASCII, leaveOpen: true);
@@ -71,6 +91,13 @@ public sealed class BinanceTradeSourceTests
             }
 
             Assert.NotNull(key);
+            if (!accept)
+            {
+                await stream.WriteAsync("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(),
+                    cancellation.Token);
+                return;
+            }
+
             var hash = System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
             var response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
                 + Convert.ToBase64String(hash) + "\r\n\r\n";
@@ -143,19 +170,18 @@ public sealed class BinanceTradeSourceTests
             {
                 producerObservedCancellation.TrySetResult();
             }
-            finally
-            {
-                writer.TryComplete();
-            }
+            // Leave the channel open so only cancellation can release the pending reader.
         });
         await using var enumerator = source.GetLiveTrades(Instrument.Parse("BTC-USDT"), cancellationTokenSource.Token).GetAsyncEnumerator(cancellationTokenSource.Token);
 
         Assert.True(await enumerator.MoveNextAsync().AsTask());
         Assert.Equal("1", enumerator.Current.Key.TradeId);
 
+        var pendingRead = enumerator.MoveNextAsync().AsTask();
+        Assert.False(pendingRead.IsCompleted);
         cancellationTokenSource.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => enumerator.MoveNextAsync().AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingRead);
         await producerObservedCancellation.Task;
     }
 
