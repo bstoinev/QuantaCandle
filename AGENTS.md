@@ -27,11 +27,6 @@ Consult `README.MD` and the relevant existing implementation before making assum
 - Do not start long-running collectors, background services, or external infrastructure unless explicitly requested.
 - Report material limitations or unresolved risks rather than hiding them.
 
-### Commit boundaries and dependencies
-
-- In a mixed task, stage and commit independently buildable QuantaCandle changes and their tests first, as a QuantaCandle-only commit. Commit dependent-project changes separately afterward. Review each staged diff; never include agent-specific code, tests, or documentation in the QuantaCandle commit.
-- Dependency direction is from dependent projects to QuantaCandle. QuantaCandle projects must not reference or instantiate dependent projects. Keep composition code that needs both on the dependent side.
-
 ### Scope of agent instructions
 
 This root `AGENTS.md` applies to the entire repository.
