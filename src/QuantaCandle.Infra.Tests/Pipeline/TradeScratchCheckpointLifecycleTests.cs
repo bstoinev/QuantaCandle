@@ -39,6 +39,52 @@ public sealed class TradeScratchCheckpointLifecycleTests
         }
     }
 
+    /// <summary>Checks bounded startup recovery without relying on a live exchange or consumer.</summary>
+    [Theory]
+    [InlineData(400, true, true)]
+    [InlineData(400, false, true)]
+    [InlineData(401, true, false)]
+    public async Task RestartBackfillsOnlyCompleteBoundedBinanceGaps(int missing, bool complete, bool fetchExpected)
+    {
+        var localRoot = CreateTempDirectory();
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var exchange = new ExchangeId("Binance");
+            var instrument = Instrument.Parse("BTC-USDT");
+            var time = new DateTimeOffset(2026, 3, 12, 12, 0, 0, TimeSpan.Zero);
+
+            TradeInfo Trade(int id, DateTimeOffset timestamp) =>
+                new(new(exchange, instrument, id.ToString(System.Globalization.CultureInfo.InvariantCulture)), timestamp, 1, 1, false);
+
+            var scratch = TradeLocalDailyFilePath.BuildScratch(localRoot, exchange, instrument);
+            await TradeJsonlFile.AppendTrades(scratch, [Trade(1, time)], token);
+            var fetcher = new Mock<ITradeGapFetchClient>(MockBehavior.Strict);
+            if (fetchExpected)
+            {
+                var page = Enumerable.Range(2, complete ? missing : missing - 1).Select(id => Trade(id, time.AddSeconds(1))).ToArray();
+                fetcher.Setup(client => client.Fetch(instrument, 2, missing + 1, It.IsAny<ITradeGapFetchedPageSink>(),
+                        null, It.IsAny<CancellationToken>()))
+                    .Returns((Instrument _, long _, long _, ITradeGapFetchedPageSink sink, ITradeGapProgressReporter? _, CancellationToken ct) =>
+                        sink.AcceptPage(page, ct));
+            }
+
+            var (lifecycle, _, _) = CreateLifecycle(localRoot, openDayGapFetchClient: fetcher.Object);
+            await lifecycle.TrackAppendedTrades([Trade(missing + 2, time.AddSeconds(2)), Trade(missing + 3, time.AddSeconds(3))], token);
+            await lifecycle.CheckpointActive(token);
+
+            var rows = await TradeJsonlFile.ReadTrades(scratch, token);
+            Assert.Equal(complete && fetchExpected ? missing + 2 : 2, rows.Count);
+            Assert.Equal(Trade(missing + 2, time.AddSeconds(2)).Key, rows.Last().Key);
+            fetcher.Verify(client => client.Fetch(instrument, 2, missing + 1, It.IsAny<ITradeGapFetchedPageSink>(),
+                null, It.IsAny<CancellationToken>()), fetchExpected ? Times.Once() : Times.Never());
+        }
+        finally
+        {
+            DeleteDirectory(localRoot);
+        }
+    }
+
     /// <summary>
     /// Poisons a persisted prefix at unchanged length so any historical row parsing during new checkpoints fails.
     /// </summary>
@@ -1137,7 +1183,8 @@ public sealed class TradeScratchCheckpointLifecycleTests
         IClock? clock = null,
         ITradeGapScanner? tradeGapScanner = null,
         ITradeGapHealer? tradeGapHealer = null,
-        ITradeDayBoundaryResolver? tradeDayBoundaryResolver = null)
+        ITradeDayBoundaryResolver? tradeDayBoundaryResolver = null,
+        ITradeGapFetchClient? openDayGapFetchClient = null)
     {
         var logMoq = new Mock<ILogMachina<TradeScratchCheckpointLifecycle>>();
         var stateStore = new InMemoryIngestionStateStore();
@@ -1150,7 +1197,7 @@ public sealed class TradeScratchCheckpointLifecycleTests
             tradeGapScanner ?? new LocalFileTradeGapScanner(),
             tradeGapHealer,
             tradeDayBoundaryResolver,
-            logMoq.Object);
+            logMoq.Object, openDayGapFetchClient: openDayGapFetchClient);
         return (result, stateStore, logMoq);
     }
 

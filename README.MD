@@ -152,6 +152,8 @@ Trade Recorder runtime files under `<workDir>`:
 
 With rollover healing configured, the recorder closes the old scratch file into a pending day file and continues live checkpoints in a new scratch file. One supervised background worker scans, heals, and dispatches pending days serially. The backlog stays on disk; the worker does not retain historical trades or an unbounded queue of day jobs in memory. Pending files are excluded from completed-day discovery and candle generation.
 
+When a Binance file checkpoint sees a same-UTC-day gap between the persisted scratch tail and the next trade, it attempts to recover at most 400 missing IDs with a two-second deadline. Only a complete, validated sequence is appended; a larger, partial, or unavailable range remains eligible for rollover healing.
+
 Graceful shutdown drains and persists accepted live trades, then cancels historical work. An interrupted pending file remains available and is rediscovered on the next recorder startup. Completed repairs become normal daily files; unresolved repairs are logged and published as partial files. Dispatch failures remain fatal and leave the local file available for startup retry. A healing backlog consumes disk space and shares disk I/O with live persistence.
 
 `qc` candle output under `<workDir>`:

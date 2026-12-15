@@ -150,7 +150,7 @@ public static class TradeJsonlFile
             Directory.CreateDirectory(directory);
         }
 
-        await using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.None);
+        await using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
         await using var writer = new StreamWriter(stream);
 
         foreach (var trade in trades)

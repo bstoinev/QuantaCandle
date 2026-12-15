@@ -22,8 +22,12 @@ public sealed class TradeScratchCheckpointLifecycle(
     ITradeGapHealer? tradeGapHealer,
     ITradeDayBoundaryResolver? tradeDayBoundaryResolver,
     ILogMachina<TradeScratchCheckpointLifecycle> log,
-    TradeRecorderDiagnostics? diagnostics = null) : ITradeCheckpointLifecycle
+    TradeRecorderDiagnostics? diagnostics = null,
+    ITradeGapFetchClient? openDayGapFetchClient = null) : ITradeCheckpointLifecycle
 {
+    private const int MaxOpenDayMissingTrades = 400;
+    private static readonly TimeSpan OpenDayFetchTimeout = TimeSpan.FromSeconds(2);
+
     private readonly SemaphoreSlim _checkpointGate = new(1, 1);
     private readonly HashSet<(ExchangeId Exchange, Instrument Symbol, DateOnly UtcDate)> _dispatchedDays = [];
     private readonly Lock _gate = new();
@@ -159,6 +163,7 @@ public sealed class TradeScratchCheckpointLifecycle(
             {
                 var baseline = await GetScratchStateAsync(pair.Key.Exchange, pair.Key.Symbol, scratchPath, cancellationToken).ConfigureAwait(false);
                 pair.Value.PreviousTrade = baseline.LastRecordedTrade;
+                pair.Value.TradesToPersist = await RecoverOpenDayBoundary(baseline, pair.Value.TradesToPersist, cancellationToken).ConfigureAwait(false);
                 pair.Value.HasBaseline = true;
             }
             var persistenceState = pair.Value.PersistenceState
@@ -188,6 +193,76 @@ public sealed class TradeScratchCheckpointLifecycle(
             _rolloverDiagnostics.Clear();
             _lastCheckpointSnapshotContexts = checkpointSnapshotContexts;
             _finalizedFileWorker?.Signal();
+        }
+    }
+
+    /// <summary>Backfills a bounded Binance gap before its first post-gap trade is appended under the checkpoint gate.</summary>
+    private async Task<IReadOnlyList<TradeInfo>> RecoverOpenDayBoundary(InstrumentScratchState baseline, IReadOnlyList<TradeInfo> trades,
+        CancellationToken cancellationToken)
+    {
+        if (openDayGapFetchClient is null || baseline.LastRecordedTrade is not {} tail || tail.Key.Exchange.Value != "Binance"
+            || baseline.ActiveScratchUtcDate is not {} day || !TryGetTradeId(tail.Key.TradeId, out var tailId) || tailId <= 0)
+            return trades;
+
+        // Restart can replay the tail (or older rows) before delivering the first new trade.
+        var nextIndex = 0;
+        while (nextIndex < trades.Count && TryGetTradeId(trades[nextIndex].Key.TradeId, out var replayId) && replayId <= tailId)
+            nextIndex++;
+        if (nextIndex == trades.Count) return trades;
+
+        var next = trades[nextIndex];
+        if (DateOnly.FromDateTime(next.Timestamp.UtcDateTime) != day || next.Timestamp < tail.Timestamp
+            || !TryGetTradeId(next.Key.TradeId, out var nextId) || nextId <= tailId || nextId - tailId is < 2 or > MaxOpenDayMissingTrades + 1)
+            return trades;
+
+        using var fetchDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        fetchDeadline.CancelAfter(OpenDayFetchTimeout);
+        var range = new OpenDayGapPage(tail, next, tailId + 1, nextId);
+        try
+        {
+            await openDayGapFetchClient.Fetch(tail.Key.Symbol, tailId + 1, nextId - 1, range, null, fetchDeadline.Token).ConfigureAwait(false);
+            fetchDeadline.Token.ThrowIfCancellationRequested();
+            if (range.IsComplete)
+            {
+                log.Info($"Recovered Binance open-day trades {tailId + 1}-{nextId - 1} before appending {next.Key}.");
+                return [.. trades.Take(nextIndex), .. range.Trades, .. trades.Skip(nextIndex)];
+            }
+            log.Warn($"Incomplete Binance open-day backfill for {tail.Key.Symbol} {tailId + 1}-{nextId - 1}; gap retained for rollover.");
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or InvalidOperationException or InvalidDataException
+                or System.Text.Json.JsonException or ArgumentException or IOException)
+        {
+            log.Warn($"Binance open-day backfill failed for {tail.Key.Symbol} {tailId + 1}-{nextId - 1}; gap retained for rollover.");
+            log.Error(ex);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return trades;
+    }
+
+    private sealed class OpenDayGapPage(TradeInfo tail, TradeInfo next, long firstId, long endExclusive) : ITradeGapFetchedPageSink
+    {
+        private long _expectedId = firstId;
+        private DateTimeOffset _previousTimestamp = tail.Timestamp;
+
+        public List<TradeInfo> Trades { get; } = [];
+        public bool IsComplete => _expectedId == endExclusive;
+
+        public ValueTask AcceptPage(IReadOnlyList<TradeInfo> pageTrades, CancellationToken cancellationToken)
+        {
+            foreach (var trade in pageTrades)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (trade.Key.Exchange != tail.Key.Exchange || trade.Key.Symbol != tail.Key.Symbol
+                    || _expectedId >= endExclusive || !TryGetTradeId(trade.Key.TradeId, out var id) || id != _expectedId
+                    || trade.Timestamp < _previousTimestamp || trade.Timestamp > next.Timestamp || trade.Price <= 0 || trade.Quantity <= 0)
+                    throw new InvalidDataException("Invalid trade in the Binance open-day backfill.");
+                Trades.Add(trade);
+                _expectedId++;
+                _previousTimestamp = trade.Timestamp;
+            }
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -396,7 +471,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         _replayFilter.RecordAppend(scratchPath, missingTrades);
         if (missingTrades.Length == 0 && File.Exists(scratchPath))
         {
-            using var stream = new FileStream(scratchPath, FileMode.Open, FileAccess.Write, FileShare.None);
+            using var stream = new FileStream(scratchPath, FileMode.Open, FileAccess.Write, FileShare.Read);
             stream.Flush(flushToDisk: true);
         }
 
@@ -1076,7 +1151,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         /// <summary>
         /// Gets the trades that should be appended to the instrument scratch file.
         /// </summary>
-        public IReadOnlyList<TradeInfo> TradesToPersist { get; } = tradesToPersist;
+        public IReadOnlyList<TradeInfo> TradesToPersist { get; set; } = tradesToPersist;
     }
 
     /// <summary>
