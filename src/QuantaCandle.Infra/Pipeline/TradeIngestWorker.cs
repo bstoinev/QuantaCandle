@@ -22,6 +22,18 @@ public sealed class TradeIngestWorker(
     /// <summary>Optional bounded receiver attached by the host before ingestion starts.</summary>
     public ChannelWriter<TradeInfo>? AcceptedTrades { private get; set; }
 
+    /// <summary>Completes the accepted trade feed after ingestion and the final flush have stopped.</summary>
+    public void CompleteAcceptedTradeFeed() => AcceptedTrades?.TryComplete();
+
+    /// <summary>Attaches a bounded, best-effort feed before ingestion starts.</summary>
+    public ChannelReader<TradeInfo> OpenAcceptedTradeFeed(int capacity)
+    {
+        if (AcceptedTrades != null) throw new InvalidOperationException("An accepted trade feed is already attached.");
+        var feed = Channel.CreateBounded<TradeInfo>(capacity);
+        AcceptedTrades = feed.Writer;
+        return feed.Reader;
+    }
+
     /// <summary>
     /// Starts supervised historical processing separately from channel draining and scratch persistence.
     /// </summary>
