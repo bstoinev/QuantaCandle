@@ -16,6 +16,27 @@ namespace QuantaCandle.Infra.Tests.Pipeline;
 public sealed class TradeIngestWorkerTests
 {
     [Fact]
+    public async Task FullLiveReceiverAndDuplicateDoNotBlockRecording()
+    {
+        var options = CreateOptions(batchSize: 3);
+        var lifecycle = new RecordingCheckpointLifecycle();
+        var worker = CreateWorker(options, new InMemoryIngestionStateStore(), new CheckpointSignal(), lifecycle, 1024, out var stats, out _);
+        var live = Channel.CreateBounded<TradeInfo>(2);
+        worker.AcceptedTrades = live.Writer;
+        var input = Channel.CreateUnbounded<TradeInfo>();
+        foreach (var id in new[] { "0", "0", "1", "2" })
+            input.Writer.TryWrite(CreateTrade(id, options.Instruments[0], DateTimeOffset.UnixEpoch));
+        input.Writer.Complete();
+        await worker.Run(input.Reader, options, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.True(live.Reader.TryRead(out var first));
+        Assert.True(live.Reader.TryRead(out var second));
+        Assert.Equal("0", first.Key.TradeId);
+        Assert.Equal("1", second.Key.TradeId);
+        Assert.Equal(3, stats.GetSnapshot().TradesWritten);
+        Assert.Equal(1, stats.GetSnapshot().DuplicatesDropped);
+    }
+
+    [Fact]
     public async Task CancelledBatchHandoffIsRetriedDuringShutdownBeforePublishingWatermark()
     {
         var options = CreateOptions(batchSize: 1);

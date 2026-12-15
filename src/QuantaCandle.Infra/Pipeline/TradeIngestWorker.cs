@@ -19,6 +19,9 @@ public sealed class TradeIngestWorker(
     TradePipelineStats stats,
     ILogMachina<TradeIngestWorker> log)
 {
+    /// <summary>Optional bounded receiver attached by the host before ingestion starts.</summary>
+    public ChannelWriter<TradeInfo>? AcceptedTrades { private get; set; }
+
     /// <summary>
     /// Starts supervised historical processing separately from channel draining and scratch persistence.
     /// </summary>
@@ -74,7 +77,7 @@ public sealed class TradeIngestWorker(
 
                         if (deduplicator.TryAccept(trade.Key))
                         {
-                            batch.Add(trade);
+                            Accept(batch, trade);
                             if (batch.Count >= options.BatchSize)
                             {
                                 var trackedTradeCount = await FlushBatch(batch, stoppingToken).ConfigureAwait(false);
@@ -120,7 +123,7 @@ public sealed class TradeIngestWorker(
                     continue;
                 }
 
-                batch.Add(trade);
+                Accept(batch, trade);
                 if (batch.Count >= options.BatchSize)
                 {
                     await FlushBatch(batch, shutdownAbortToken).ConfigureAwait(false);
@@ -130,6 +133,12 @@ public sealed class TradeIngestWorker(
             await FlushBatch(batch, shutdownAbortToken).ConfigureAwait(false);
             await FlushSinkOnShutdown(shutdownAbortToken).ConfigureAwait(false);
         }
+    }
+
+    private void Accept(List<TradeInfo> batch, TradeInfo trade)
+    {
+        batch.Add(trade);
+        AcceptedTrades?.TryWrite(trade);
     }
 
     private async Task<int> FlushBatch(List<TradeInfo> batch, CancellationToken cancellationToken)
