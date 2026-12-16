@@ -98,6 +98,23 @@ S3 settings currently supported:
 
 The recorder also accepts `--s3Bucket` and `--s3Prefix` explicitly.
 
+#### Daily ZIP archiving
+
+On Windows, the Binance file sink automatically creates ZIPs beside the raw files. Linux, including the Linux image built from this repository's Dockerfile, records and finalizes raw JSONL as usual. It skips archiving because the recorder's same-handle source deletion is Windows-specific. The S3 and null sinks keep their existing behavior.
+
+```powershell
+tr.exe BTCUSDT -x Binance --sink file --outDir 'W:\trade-data'
+```
+
+The background rollover worker must verify the UTC boundaries and local trade IDs before publishing closed-day evidence. It keeps the newest certified day raw for each exchange and instrument. Each qualifying rollover can archive the next-newest certified raw day. Pending, partial, scratch, and uncertified files are ineligible. The first certified day stays raw.
+
+The worker stages the ZIP beside its destination at `W:\trade-data\Binance\BTC-USDT\yyyy-MM-dd.jsonl.zip`. The ZIP contains one root entry named `yyyy-MM-dd.jsonl`. The worker rechecks the source IDs and checks the entry length and SHA-256 before and after publishing the ZIP without overwrite. It then removes the source by the same Windows handle it read. Use recorder-owned directories without links. The ID check uses a bitmap capped at 32 MiB, and larger days stay raw.
+
+An interruption after publication can leave both files. A later qualifying rollover can verify an identical existing ZIP and finish removing the raw source if it is still next in line. A conflicting ZIP or archive error leaves the source intact. Cancellation before source removal retains the raw file. An abrupt stop can leave a staging file. Existing archives are not migrated.
+
+Keep the `yyyy-MM-dd.closed-day.json` sidecars with the recorder data and its backups. They certify stream, UTC date, and one row per ID in the inclusive range. They carry no payload hash. Replay prefers raw JSONL when available and uses the sidecar for exact trade ID membership when the raw file is gone. TradeRecorder opens ZIPs only for archive integrity verification. Restore the original JSONL before replaying an older archive without a sidecar.
+
+
 ### `QuantaCandle.CLI` / `qc`
 
 Help:
@@ -155,6 +172,8 @@ With rollover healing configured, the recorder closes the old scratch file into 
 When a Binance file checkpoint sees a same-UTC-day gap between the persisted scratch tail and the next trade, it attempts to recover at most 400 missing IDs with a two-second deadline. Only a complete, validated sequence is appended; a larger, partial, or unavailable range remains eligible for rollover healing.
 
 Graceful shutdown drains and persists accepted live trades, then cancels historical work. An interrupted pending file remains available and is rediscovered on the next recorder startup. Completed repairs become normal daily files; unresolved repairs are logged and published as partial files. Dispatch failures remain fatal and leave the local file available for startup retry. A healing backlog consumes disk space and shares disk I/O with live persistence.
+
+A regular `yyyy-MM-dd.jsonl` filename does not attest to full UTC day coverage. The recorder can publish that name without a rollover healer, or when BestEffort boundary resolution cannot confirm the day end or throws. Partial files generally indicate detected unresolved gaps or a rollover scan or healing error. The local scanner rejects malformed trade rows and nonnumeric IDs during a healing pass. A name seen on restart supplies no verification evidence.
 
 `qc` candle output under `<workDir>`:
 

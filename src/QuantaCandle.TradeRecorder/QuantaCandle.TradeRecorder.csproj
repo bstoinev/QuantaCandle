@@ -7,6 +7,7 @@
         <Nullable>enable</Nullable>
         <AssemblyName>tr</AssemblyName>
         <AssemblyTitle>Trade Recorder</AssemblyTitle>
+        <Version>1.1.0</Version>
     </PropertyGroup>
 
     <ItemGroup>

@@ -23,9 +23,12 @@ public sealed class TradeScratchCheckpointLifecycle(
     ITradeDayBoundaryResolver? tradeDayBoundaryResolver,
     ILogMachina<TradeScratchCheckpointLifecycle> log,
     TradeRecorderDiagnostics? diagnostics = null,
-    ITradeGapFetchClient? openDayGapFetchClient = null) : ITradeCheckpointLifecycle
+    ITradeGapFetchClient? openDayGapFetchClient = null,
+    TradeDailyArchive? dailyArchive = null) : ITradeCheckpointLifecycle
 {
+    private const int DeletePendingHResult = unchecked((int)0x8007012F);
     private const int MaxOpenDayMissingTrades = 400;
+    private const int SharingViolationHResult = unchecked((int)0x80070020);
     private static readonly TimeSpan OpenDayFetchTimeout = TimeSpan.FromSeconds(2);
 
     private readonly SemaphoreSlim _checkpointGate = new(1, 1);
@@ -569,20 +572,52 @@ public sealed class TradeScratchCheckpointLifecycle(
             var finalizedPath = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, day.Key);
             var partialPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, day.Key);
             var pendingPath = TradeLocalDailyFilePath.BuildPending(localRootDirectory, exchange, instrument, day.Key);
-            var recordedPath = File.Exists(pendingPath) ? pendingPath : File.Exists(finalizedPath) ? finalizedPath : partialPath;
-            if (File.Exists(recordedPath))
+            string? FindRecordedPath() => File.Exists(pendingPath) ? pendingPath
+                : File.Exists(finalizedPath) ? finalizedPath : File.Exists(partialPath) ? partialPath : null;
+
+            var batch = day.ToArray();
+            var recordedPath = FindRecordedPath();
+            var firstRecordedPath = recordedPath;
+            TradeInfo[]? missingTrades = null;
+            Exception? rawReadError = null;
+            for (var attempt = 0; recordedPath is not null && attempt < 2; attempt++)
             {
-                TradeInfo[] missingTrades;
                 try
                 {
-                    missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken, requireExistingFile: true).ConfigureAwait(false);
+                    missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, batch, cancellationToken, requireExistingFile: true)
+                        .ConfigureAwait(false);
+                    break;
                 }
-                catch (FileNotFoundException) when (recordedPath == pendingPath)
+                catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException
+                    || (exception is IOException or UnauthorizedAccessException)
+                    && (!File.Exists(recordedPath) || exception.HResult == DeletePendingHResult))
                 {
-                    // The worker may promote the pending file between path selection and opening the replay reader.
-                    recordedPath = File.Exists(finalizedPath) ? finalizedPath : partialPath;
-                    missingTrades = await TradeScratchReplayFilter.FindUnrecorded(recordedPath, day.ToArray(), cancellationToken, requireExistingFile: true).ConfigureAwait(false);
+                    // The worker can promote pending to final, then the hook can remove the final JSONL.
+                    rawReadError = exception;
+                    recordedPath = FindRecordedPath();
                 }
+                catch (Exception exception) when (OperatingSystem.IsWindows() && recordedPath == finalizedPath
+                    && (exception is UnauthorizedAccessException || exception is IOException && exception.HResult == SharingViolationHResult))
+                {
+                    // A Windows archiver may hold the published JSONL open with delete access.
+                    rawReadError = exception;
+                    break;
+                }
+            }
+
+            var evidence = TradeClosedDayEvidence.Read(finalizedPath, exchange, instrument, day.Key);
+            if (evidence is not null)
+            {
+                if (File.Exists(pendingPath) || File.Exists(partialPath))
+                {
+                    throw new InvalidDataException($"Closed-day evidence conflicts with pending or partial data for '{finalizedPath}'.");
+                }
+
+                evidence.ValidateReplay(batch, finalizedPath);
+            }
+
+            if (missingTrades is not null)
+            {
                 if (missingTrades.Length > 0)
                 {
                     throw new InvalidOperationException($"The finalized day file already exists for UTC day {day.Key:yyyy-MM-dd}: {recordedPath}.");
@@ -590,16 +625,24 @@ public sealed class TradeScratchCheckpointLifecycle(
 
                 if (recordedPath != pendingPath && (tradeGapScanner is null || tradeGapHealer is null))
                 {
-                    await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath, cancellationToken).ConfigureAwait(false);
-                }
-                if (diagnostics?.Enabled == true)
-                {
-                    RecordDiagnosticAppend(day.ToArray(), 0, 0);
+                    await DispatchFinalizedFileAsync(exchange, instrument, day.Key, recordedPath!, cancellationToken, recordDispatch: evidence is null)
+                        .ConfigureAwait(false);
                 }
             }
-            else
+            else if (evidence is null)
             {
-                result.AddRange(day);
+                if (firstRecordedPath is not null)
+                {
+                    throw new InvalidOperationException($"Closed-day JSONL could not be read during replay without verified evidence for '{finalizedPath}'.", rawReadError);
+                }
+
+                result.AddRange(batch);
+                continue;
+            }
+
+            if (diagnostics?.Enabled == true)
+            {
+                RecordDiagnosticAppend(batch, 0, 0);
             }
         }
 
@@ -665,9 +708,10 @@ public sealed class TradeScratchCheckpointLifecycle(
         }
 
         var pendingPath = TradeLocalDailyFilePath.BuildPending(localRootDirectory, exchange, instrument, utcDate);
-        if (File.Exists(finalizedPath) || File.Exists(partialFinalizedPath) || File.Exists(pendingPath))
+        if (File.Exists(finalizedPath) || File.Exists(partialFinalizedPath) || File.Exists(pendingPath)
+            || TradeClosedDayEvidence.Read(finalizedPath, exchange, instrument, utcDate) is not null)
         {
-            throw new InvalidOperationException($"A closed day file already exists for UTC day {utcDate:yyyy-MM-dd}: {finalizedPath}, {partialFinalizedPath}, or {pendingPath}.");
+            throw new InvalidOperationException($"Closed-day data or evidence already exists for '{finalizedPath}'.");
         }
 
         var result = tradeGapScanner is not null && tradeGapHealer is not null ? pendingPath : finalizedPath;
@@ -696,17 +740,20 @@ public sealed class TradeScratchCheckpointLifecycle(
         var dispatchStarted = false;
         try
         {
-            if (File.Exists(TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, utcDate))
-                || File.Exists(TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate)))
+            var finalizedPath = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, utcDate);
+            if (File.Exists(finalizedPath)
+                || File.Exists(TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate))
+                || TradeClosedDayEvidence.Read(finalizedPath, exchange, instrument, utcDate) is not null)
             {
                 throw new InvalidOperationException($"Pending and completed files coexist for UTC day {utcDate:yyyy-MM-dd}: {pendingPath}.");
             }
 
-            var path = await TryHealRolloverFinalizedDayAsync(exchange, instrument, utcDate, pendingPath, cancellationToken).ConfigureAwait(false);
+            var (path, archiveSkipReason, evidence) = await TryHealRolloverFinalizedDayAsync(exchange, instrument, utcDate, pendingPath, cancellationToken)
+                .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (path == pendingPath)
             {
-                path = TradeLocalDailyFilePath.Build(localRootDirectory, exchange, instrument, utcDate);
+                path = finalizedPath;
                 File.Move(pendingPath, path);
             }
 
@@ -714,6 +761,33 @@ public sealed class TradeScratchCheckpointLifecycle(
                 path.EndsWith(".partial.jsonl", StringComparison.OrdinalIgnoreCase) ? "partial" : "complete");
             dispatchStarted = true;
             await DispatchFinalizedFileAsync(exchange, instrument, utcDate, path, cancellationToken, context, recordDispatch: false).ConfigureAwait(false);
+
+            if (dailyArchive is not null)
+            {
+                if (evidence is not null && path == finalizedPath)
+                {
+                    try
+                    {
+                        evidence.Publish(path, cancellationToken);
+                        if (TradeClosedDayEvidence.Read(path, exchange, instrument, utcDate) != evidence)
+                        {
+                            throw new InvalidDataException($"Published closed-day evidence does not match the verified day '{path}'.");
+                        }
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+                    {
+                        log.Warn($"Trade archiving skipped for '{path}': could not persist closed-day evidence. The JSONL was retained.");
+                        log.Error(exception);
+                        return;
+                    }
+
+                    await dailyArchive.Run(path, exchange, instrument, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    log.Warn($"Trade archiving skipped for '{path}': {archiveSkipReason ?? "the day was not published as a regular daily file"}.");
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -823,7 +897,7 @@ public sealed class TradeScratchCheckpointLifecycle(
     /// <summary>
     /// Runs one deterministic rollover healing pass for the finalized UTC day and downgrades the file name to partial when gaps remain.
     /// </summary>
-    private async Task<string> TryHealRolloverFinalizedDayAsync(
+    private async Task<(string Path, string? CompressionSkipReason, TradeClosedDayEvidence? Evidence)> TryHealRolloverFinalizedDayAsync(
         ExchangeId exchange,
         Instrument instrument,
         DateOnly utcDate,
@@ -831,15 +905,17 @@ public sealed class TradeScratchCheckpointLifecycle(
         CancellationToken cancellationToken)
     {
         var result = finalizedPath;
+        string? archiveSkipReason = "rollover verification did not complete";
+        TradeClosedDayEvidence? evidence = null;
 
         if (tradeGapScanner is null || tradeGapHealer is null)
         {
-            return result;
+            return (result, archiveSkipReason, evidence);
         }
 
         try
         {
-            var repairPlans = await BuildRolloverRepairPlansAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
+            var (repairPlans, _, _) = await BuildRolloverRepairPlansAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
             if (repairPlans.Count > 0)
             {
                 log.Info($"Trade rollover healing start: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}, repairPlanCount={repairPlans.Count}, path={finalizedPath}.");
@@ -851,15 +927,22 @@ public sealed class TradeScratchCheckpointLifecycle(
                 }
             }
 
-            var remainingRepairPlans = await BuildRolloverRepairPlansAsync(exchange, instrument, utcDate, finalizedPath, cancellationToken).ConfigureAwait(false);
+            var (remainingRepairPlans, verificationFailure, verifiedEvidence) = await BuildRolloverRepairPlansAsync(
+                exchange, instrument, utcDate, finalizedPath, cancellationToken, verifyCoverage: dailyArchive is not null).ConfigureAwait(false);
+            archiveSkipReason = verificationFailure;
             if (remainingRepairPlans.Count > 0)
             {
+                archiveSkipReason = "unresolved trade gaps remain";
                 var partialFinalizedPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate);
                 var remainingGapText = string.Join(", ", remainingRepairPlans.Select(static plan => $"{plan.Gap.MissingTradeIds?.FirstTradeId}-{plan.Gap.MissingTradeIds?.LastTradeId}"));
 
                 log.Warn($"Trade rollover healing incomplete: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}, remainingGapCount={remainingRepairPlans.Count}, remainingGaps=[{remainingGapText}], finalPath={partialFinalizedPath}.");
                 File.Move(finalizedPath, partialFinalizedPath);
                 result = partialFinalizedPath;
+            }
+            else
+            {
+                evidence = verifiedEvidence;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -870,6 +953,7 @@ public sealed class TradeScratchCheckpointLifecycle(
         {
             var partialFinalizedPath = TradeLocalDailyFilePath.BuildPartial(localRootDirectory, exchange, instrument, utcDate);
 
+            archiveSkipReason = "rollover scan or verification failed";
             log.Warn($"Trade rollover healing failed: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}. Finalizing partial day file.");
             log.Error(ex);
 
@@ -883,18 +967,19 @@ public sealed class TradeScratchCheckpointLifecycle(
                 : finalizedPath;
         }
 
-        return result;
+        return (result, archiveSkipReason, evidence);
     }
 
     /// <summary>
-    /// Builds the one-pass rollover repair plan by combining interior local gaps with BestEffort UTC day boundary gaps.
+    /// Combines local gaps with BestEffort UTC boundary gaps and optionally checks for positive coverage evidence.
     /// </summary>
-    private async Task<IReadOnlyList<TradeGapRepairPlan>> BuildRolloverRepairPlansAsync(
+    private async Task<(IReadOnlyList<TradeGapRepairPlan> Plans, string? VerificationFailure, TradeClosedDayEvidence? Evidence)> BuildRolloverRepairPlansAsync(
         ExchangeId exchange,
         Instrument instrument,
         DateOnly utcDate,
         string finalizedPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool verifyCoverage = false)
     {
         var candidateFile = CreateCandidateFile(finalizedPath, utcDate);
         var scanRequest = new TradeGapScanRequest(localRootDirectory, [candidateFile], []);
@@ -903,7 +988,9 @@ public sealed class TradeScratchCheckpointLifecycle(
             .ConfigureAwait(false);
         var result = CreateRepairPlans(scanResult);
 
-        var boundaryTradePair = await TryReadBoundaryTradePairAsync(finalizedPath, cancellationToken).ConfigureAwait(false);
+        var boundaryTradePair = await TryReadBoundaryTradePairAsync(finalizedPath, exchange, instrument, utcDate, verifyCoverage, cancellationToken).ConfigureAwait(false);
+        string? verificationFailure = "both UTC day boundaries could not be verified";
+        TradeClosedDayEvidence? evidence = null;
         if (boundaryTradePair is not null && tradeDayBoundaryResolver is not null)
         {
             try
@@ -916,6 +1003,30 @@ public sealed class TradeScratchCheckpointLifecycle(
                         TradeDayBoundaryResolutionMode.BestEffort,
                         cancellationToken)
                     .ConfigureAwait(false);
+
+                if (verifyCoverage)
+                {
+                    var local = boundaryTradePair.Value;
+                    if (scanResult.TotalFilesScanned != 1 || scanResult.TotalTradesScanned != local.TradeCount || scanResult.SkippedNonNumericTradeCount != 0
+                        || !local.RowsMatchExpectedIdentity)
+                    {
+                        verificationFailure = "the local scan did not verify canonical positive trade IDs for the expected stream and UTC day";
+                    }
+                    else if (boundary.Warning is null && boundary.ExpectedLastTradeId is { } last
+                        && boundary.Exchange == exchange && boundary.Symbol == instrument && boundary.UtcDate == utcDate)
+                    {
+                        var first = boundary.ExpectedFirstTradeId;
+                        if (local.MinimumTradeId == first && local.MaximumTradeId == last && local.TradeCount == last - first + 1)
+                        {
+                            evidence = TradeClosedDayEvidence.Create(exchange, instrument, utcDate, first, last, local.TradeCount);
+                            verificationFailure = null;
+                        }
+                        else
+                        {
+                            verificationFailure = "the local trade count or ID range does not match the verified UTC boundaries";
+                        }
+                    }
+                }
 
                 if (!string.IsNullOrWhiteSpace(boundary.Warning))
                 {
@@ -954,6 +1065,8 @@ public sealed class TradeScratchCheckpointLifecycle(
             }
             catch (Exception ex)
             {
+                evidence = null;
+                verificationFailure = "UTC day boundary resolution failed";
                 log.Warn($"Trade rollover boundary resolution failed: exchange={exchange}, instrument={instrument}, utcDate={utcDate:yyyy-MM-dd}. Continuing without boundary repair planning.");
                 log.Error(ex);
             }
@@ -963,7 +1076,7 @@ public sealed class TradeScratchCheckpointLifecycle(
             .OrderBy(static plan => plan.Gap.MissingTradeIds?.FirstTradeId ?? long.MaxValue)
             .ThenBy(static plan => plan.Gap.MissingTradeIds?.LastTradeId ?? long.MaxValue)
             .ToList();
-        return result;
+        return (result, verificationFailure, evidence);
     }
 
     /// <summary>
@@ -1015,11 +1128,16 @@ public sealed class TradeScratchCheckpointLifecycle(
     /// <summary>
     /// Reads the local first and last trade identifiers for the finalized UTC day file.
     /// </summary>
-    private static async Task<BoundaryTradePair?> TryReadBoundaryTradePairAsync(string finalizedPath, CancellationToken cancellationToken)
+    private static async Task<BoundaryTradePair?> TryReadBoundaryTradePairAsync(
+        string finalizedPath, ExchangeId exchange, Instrument instrument, DateOnly utcDate, bool verifyCoverage, CancellationToken cancellationToken)
     {
         BoundaryTrade? firstTrade = null;
         BoundaryTrade? lastTrade = null;
         var lineNumber = 0;
+        var rowsMatchExpectedIdentity = true;
+        var tradeCount = 0L;
+        var minimumTradeId = long.MaxValue;
+        var maximumTradeId = long.MinValue;
 
         await foreach (var line in File.ReadLinesAsync(finalizedPath, cancellationToken).ConfigureAwait(false))
         {
@@ -1047,10 +1165,19 @@ public sealed class TradeScratchCheckpointLifecycle(
             }
 
             lastTrade = boundaryTrade;
+            if (verifyCoverage)
+            {
+                rowsMatchExpectedIdentity &= string.Equals(trade.Key.Exchange.Value, exchange.Value, StringComparison.OrdinalIgnoreCase)
+                    && trade.Key.Symbol == instrument && DateOnly.FromDateTime(boundaryTrade.Timestamp.UtcDateTime) == utcDate
+                    && TradeClosedDayEvidence.IsCanonicalId(trade.Key.TradeId, numericTradeId);
+                tradeCount++;
+                minimumTradeId = Math.Min(minimumTradeId, numericTradeId);
+                maximumTradeId = Math.Max(maximumTradeId, numericTradeId);
+            }
         }
 
         BoundaryTradePair? result = firstTrade is not null && lastTrade is not null
-            ? new BoundaryTradePair(firstTrade.Value, lastTrade.Value)
+            ? new BoundaryTradePair(firstTrade.Value, lastTrade.Value, rowsMatchExpectedIdentity, minimumTradeId, maximumTradeId, tradeCount)
             : null;
         return result;
     }
@@ -1174,7 +1301,8 @@ public sealed class TradeScratchCheckpointLifecycle(
     /// <summary>
     /// Describes the local first and last trade ids for one finalized UTC day file.
     /// </summary>
-    private readonly record struct BoundaryTradePair(BoundaryTrade First, BoundaryTrade Last)
+    private readonly record struct BoundaryTradePair(
+        BoundaryTrade First, BoundaryTrade Last, bool RowsMatchExpectedIdentity, long MinimumTradeId, long MaximumTradeId, long TradeCount)
     {
         public string FirstTradeId => First.TradeId;
 

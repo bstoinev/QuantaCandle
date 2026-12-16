@@ -83,6 +83,22 @@ public sealed class TradeRecorderCompositionRootTests
         }
     }
 
+    [Theory]
+    [InlineData("Binance", "file")]
+    [InlineData("Binance", "null")]
+    [InlineData("Stub", "file")]
+    public void ConfigureUsesNativeArchiveOnlyForWindowsBinanceFileSink(string exchange, string sink)
+    {
+        using var container = new Container();
+        var options = TradeRecorderCommand.Parse(["BTCUSDT", "-x", exchange, "--sink", sink, "--outDir", "trade data"]);
+
+        TradeRecorderCompositionRoot.Configure(container, options);
+        container.Verify();
+
+        var archive = container.GetRegistration(typeof(QuantaCandle.Infra.Storage.TradeDailyArchive), throwOnFailure: false);
+        Assert.Equal(OperatingSystem.IsWindows() && exchange == "Binance" && sink == "file", archive is not null);
+    }
+
     [Fact]
     public void ConfigureUsesFileSinkWhenSinkOptionIsOmitted()
     {
